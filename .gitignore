@@ -1,0 +1,5 @@
+/target/
+/dist/
+/.pair/
+.DS_Store
+*.key
