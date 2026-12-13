@@ -5,6 +5,7 @@ use std::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::{
     Foundation::*,
+    Graphics::Gdi::{CreateFontW, DeleteObject, FW_SEMIBOLD},
     System::LibraryLoader::GetModuleHandleW,
     UI::{Shell::*, WindowsAndMessaging::*},
 };
@@ -106,9 +107,41 @@ fn pair(hwnd: HWND) {
 
 unsafe extern "system" fn pair_dialog(hwnd: HWND, msg: u32, w: WPARAM, _: LPARAM) -> isize {
     use crate::pairing::{self, Progress};
+    use std::sync::atomic::Ordering;
     unsafe {
         match msg {
             WM_INITDIALOG | WM_COMMAND if msg == WM_INITDIALOG || w as u16 == 103 => {
+                if msg == WM_INITDIALOG {
+                    let title = format!("This PC   ·   {}", soundhop::discovery::computer_name());
+                    SetDlgItemTextW(hwnd, 104, wide(&title).as_ptr());
+                    SendDlgItemMessageW(hwnd, 105, BM_SETCHECK, 1, 0);
+                    pairing::DISCOVERABLE.store(true, Ordering::Relaxed);
+                    let mut size = RECT {
+                        bottom: 15,
+                        ..Default::default()
+                    };
+                    MapDialogRect(hwnd, &mut size);
+                    let font = CreateFontW(
+                        -size.bottom,
+                        0,
+                        0,
+                        0,
+                        FW_SEMIBOLD as i32,
+                        0,
+                        0,
+                        0,
+                        1,
+                        0,
+                        0,
+                        0,
+                        0,
+                        wide("Segoe UI").as_ptr(),
+                    );
+                    if !font.is_null() {
+                        SetWindowLongPtrW(hwnd, GWLP_USERDATA, font as isize);
+                        SendDlgItemMessageW(hwnd, 101, WM_SETFONT, font as usize, 1);
+                    }
+                }
                 SetDlgItemTextW(hwnd, 101, wide(&pairing::generate()).as_ptr());
                 SetDlgItemTextW(
                     hwnd,
@@ -116,6 +149,17 @@ unsafe extern "system" fn pair_dialog(hwnd: HWND, msg: u32, w: WPARAM, _: LPARAM
                     wide("Valid for two minutes. Keep this code private.").as_ptr(),
                 );
                 SetTimer(hwnd, 1, 500, None);
+            }
+            WM_COMMAND if w as u16 == 105 => {
+                let checked = SendDlgItemMessageW(hwnd, 105, BM_GETCHECK, 0, 0) == 1;
+                pairing::DISCOVERABLE.store(checked, Ordering::Relaxed);
+            }
+            WM_DESTROY => {
+                let font = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+                if font != 0 {
+                    DeleteObject(font as _);
+                }
+                return 0;
             }
             WM_TIMER => {
                 let message = match pairing::progress() {
@@ -129,6 +173,12 @@ unsafe extern "system" fn pair_dialog(hwnd: HWND, msg: u32, w: WPARAM, _: LPARAM
                         SetDlgItemTextW(hwnd, 101, wide("Paired").as_ptr());
                         SetDlgItemTextW(hwnd, 2, wide("Done").as_ptr());
                         EnableWindow(GetDlgItem(hwnd, 103), 0);
+                        EnableWindow(GetDlgItem(hwnd, 105), 0);
+                        SetDlgItemTextW(
+                            hwnd,
+                            100,
+                            wide("Ready to receive audio from your Mac.").as_ptr(),
+                        );
                         "The new pairing is saved in Credential Manager.".to_owned()
                     }
                     state => {

@@ -155,7 +155,7 @@ fn stream(
             }
         }
         let route = link.current(now);
-        // Bits: reachable, Windows rendered audio recently, Tailscale path.
+        // Bits: reachable, Windows rendered audio recently, saved address.
         let status = route.map_or(0, |r| {
             1 | ((r.playing as u8) << 1) | ((link_is_tail(r.addr, tail) as u8) << 2)
         });

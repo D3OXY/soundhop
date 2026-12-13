@@ -1,13 +1,15 @@
 1 ICON "Soundhop.ico"
 
-101 DIALOGEX 0, 0, 258, 145
+101 DIALOGEX 0, 0, 266, 176
 STYLE 0x80C808C0
-CAPTION "Pair with Mac"
+CAPTION "Soundhop  |  Pair with Mac"
 FONT 10, "Segoe UI"
 BEGIN
-    CTEXT "Open Soundhop on your Mac, choose Pair with Windows and enter this code.", 100, 14, 12, 230, 30
-    EDITTEXT 101, 51, 47, 156, 20, 0x00000801
-    CTEXT "", 102, 8, 76, 242, 23
-    PUSHBUTTON "New code", 103, 48, 111, 76, 22
-    DEFPUSHBUTTON "Cancel", 2, 134, 111, 76, 22
+    CTEXT "", 104, 10, 12, 246, 14
+    CTEXT "On your Mac, choose Pair with Windows and enter this code.", 100, 16, 32, 234, 22
+    EDITTEXT 101, 53, 57, 160, 26, 0x00000801
+    CTEXT "", 102, 8, 91, 250, 20
+    AUTOCHECKBOX "Share this PC's name during pairing", 105, 49, 116, 191, 12
+    PUSHBUTTON "New code", 103, 49, 141, 79, 22
+    DEFPUSHBUTTON "Cancel", 2, 138, 141, 79, 22
 END

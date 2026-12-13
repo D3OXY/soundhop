@@ -144,13 +144,20 @@ pub enum Failure {
 fn exchange(
     socket: &UdpSocket,
     destination: SocketAddr,
+    fallback: Option<SocketAddr>,
     packet: &[u8],
     prefix: &[u8],
     length: usize,
 ) -> Option<(Vec<u8>, SocketAddr)> {
     let mut bytes = [0; 128];
-    for _ in 0..10 {
+    for attempt in 0..10 {
         let _ = socket.send_to(packet, destination);
+        // Give the selected PC a head start on LANs with multiple invitations.
+        // Reuse the same hello so both paths consume just one attempt on the PC.
+        let lan = fallback.filter(|_| attempt >= 2);
+        if let Some(addr) = lan {
+            let _ = socket.send_to(packet, addr);
+        }
         let end = Instant::now() + Duration::from_millis(350);
         while Instant::now() < end {
             let Ok((n, peer)) = socket.recv_from(&mut bytes) else {
@@ -158,8 +165,9 @@ fn exchange(
             };
             if n == length + prefix.len()
                 && bytes[..n].starts_with(prefix)
-                && peer.port() == destination.port()
-                && (destination.ip() == Ipv4Addr::BROADCAST || peer.ip() == destination.ip())
+                && [Some(destination), lan].into_iter().flatten().any(|addr| {
+                    peer == addr || (addr.ip() == Ipv4Addr::BROADCAST && peer.port() == addr.port())
+                })
             {
                 return Some((bytes[prefix.len()..n].to_vec(), peer));
             }
@@ -169,7 +177,11 @@ fn exchange(
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn pair(code: &[u8], destination: SocketAddr) -> Result<Key, Failure> {
+fn pair(
+    code: &[u8],
+    destination: SocketAddr,
+    fallback: Option<SocketAddr>,
+) -> Result<Key, Failure> {
     if code.len() != 8 || !code.iter().all(u8::is_ascii_digit) {
         return Err(Failure::WrongCode);
     }
@@ -183,14 +195,28 @@ fn pair(code: &[u8], destination: SocketAddr) -> Result<Key, Failure> {
         &Identity::new(MAC),
         &Identity::new(PC),
     );
-    let (response, peer) = exchange(&socket, destination, &[HELLO, &out].concat(), REPLY, 65)
-        .ok_or(Failure::NoReceiver)?;
+    let (response, peer) = exchange(
+        &socket,
+        destination,
+        fallback,
+        &[HELLO, &out].concat(),
+        REPLY,
+        65,
+    )
+    .ok_or(Failure::NoReceiver)?;
     let keys = finish(state, &response[..33]).ok_or(Failure::WrongCode)?;
     if !bool::from(keys.pc.ct_eq(&response[33..])) {
         return Err(Failure::WrongCode);
     }
-    let (ack, _) = exchange(&socket, peer, &[CONFIRM, &keys.mac].concat(), SAVED, 32)
-        .ok_or(Failure::NotSaved)?;
+    let (ack, _) = exchange(
+        &socket,
+        peer,
+        None,
+        &[CONFIRM, &keys.mac].concat(),
+        SAVED,
+        32,
+    )
+    .ok_or(Failure::NotSaved)?;
     if !bool::from(keys.saved.ct_eq(&ack)) {
         return Err(Failure::NotSaved);
     }
@@ -199,13 +225,15 @@ fn pair(code: &[u8], destination: SocketAddr) -> Result<Key, Failure> {
 
 #[cfg(target_os = "macos")]
 #[unsafe(no_mangle)]
-unsafe extern "C" fn sh_pair(code: *const [u8; 8], ip: u32, key: *mut Key) -> i32 {
-    let dest = if ip == 0 {
-        Ipv4Addr::BROADCAST
+unsafe extern "C" fn sh_pair(code: *const [u8; 8], ip: u32, selected: bool, key: *mut Key) -> i32 {
+    let lan = (Ipv4Addr::BROADCAST, PORT).into();
+    let destination = if ip == 0 {
+        lan
     } else {
-        Ipv4Addr::from(ip)
+        (Ipv4Addr::from(ip), PORT).into()
     };
-    match pair(unsafe { &*code }, (dest, PORT).into()) {
+    let fallback = (ip != 0 && !selected).then_some(lan);
+    match pair(unsafe { &*code }, destination, fallback) {
         Ok(new_key) => {
             unsafe {
                 *key = new_key;
@@ -219,8 +247,7 @@ unsafe extern "C" fn sh_pair(code: *const [u8; 8], ip: u32, key: *mut Key) -> i3
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn paired_after_dropped_receipt_without_writing_twice() {
+    fn loopback_pair(direct: Option<SocketAddr>, drop_receipt: bool) {
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         socket
             .set_read_timeout(Some(Duration::from_secs(3)))
@@ -240,7 +267,7 @@ mod tests {
                         true
                     })
                     .unwrap();
-                if invite.paired() && !dropped {
+                if invite.paired() && drop_receipt && !dropped {
                     dropped = true;
                     continue;
                 }
@@ -250,8 +277,32 @@ mod tests {
                 }
             }
         });
-        let mac = pair(code.as_bytes(), dest).unwrap();
+        let mac = pair(
+            code.as_bytes(),
+            direct.unwrap_or(dest),
+            direct.map(|_| dest),
+        )
+        .unwrap();
         assert_eq!(worker.join().unwrap(), mac);
+    }
+
+    #[test]
+    fn paired_after_dropped_receipt_without_writing_twice() {
+        loopback_pair(None, true);
+    }
+
+    #[test]
+    fn offline_address_falls_back_to_lan_and_only_confirms_with_responder() {
+        let silent = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        loopback_pair(Some(silent.local_addr().unwrap()), false);
+        silent.set_nonblocking(true).unwrap();
+        let mut data = [0; 128];
+        let mut count = 0;
+        while let Ok((n, _)) = silent.recv_from(&mut data) {
+            assert!(data[..n].starts_with(HELLO));
+            count += 1;
+        }
+        assert!(count > 0);
     }
 
     #[test]

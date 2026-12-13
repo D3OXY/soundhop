@@ -119,27 +119,53 @@ private struct PairingView: View {
   @ObservedObject var app: AppDelegate
   @State var address: String
   @State private var code = ""
+  @State private var nearby: [Pairing.PC] = []
+  @State private var selected: Pairing.PC?
   @FocusState private var focused: Bool
 
   private var destination: String { address.trimmingCharacters(in: .whitespacesAndNewlines) }
   private var invalidIP: Bool { Pairing.address(destination) == nil }
   private var editingAddress: Bool { app.available && code.isEmpty && destination != app.address }
 
+  private var scanning: Bool { app.settingsVisible && !app.pairing }
+  private var needsSelection: Bool {
+    nearby.count > 1 && selected == nil && destination.isEmpty && !editingAddress
+  }
+  private var canSubmit: Bool {
+    !invalidIP && !needsSelection && (editingAddress || code.count == 8)
+  }
+
+  private var deviceLabel: String {
+    if let selected { return selected.name + " · " + selected.address }
+    if nearby.count == 1 { return "Automatic · " + nearby[0].name }
+    if nearby.isEmpty { return "Automatic · Searching LAN…" }
+    return (needsSelection ? "Choose a PC" : "Automatic") + " · " + String(nearby.count) + " nearby"
+  }
+
   var body: some View {
-    VStack(spacing: 14) {
-      HStack(spacing: 16) {
-        Image(systemName: "laptopcomputer")
-        Image(systemName: "link").font(.system(size: 16)).foregroundStyle(jade)
-        Image(systemName: "display")
-      }.font(.system(size: 30, weight: .light)).foregroundStyle(.white.opacity(0.9))
+    VStack(spacing: 12) {
       VStack(spacing: 6) {
         Text("Pair with Windows").font(.system(size: 22, weight: .semibold)).tracking(-0.5)
-        Text(
-          "On your PC, open Soundhop in the tray and choose **Pair with Mac**. Enter the code shown there."
-        )
-        .font(.system(size: 13)).foregroundStyle(.white.opacity(0.72))
-        .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+        Text("Choose **Pair with Mac** in the Windows tray, then enter the eight-digit code.")
+          .font(.system(size: 13)).foregroundStyle(.white.opacity(0.72))
+          .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
       }
+      Menu {
+        Button("Automatic") { selected = nil }
+        if !nearby.isEmpty {
+          Divider()
+          ForEach(nearby, id: \.self) { pc in
+            Button(pc.name + "  ·  " + pc.address) { selected = pc }
+          }
+        }
+      } label: {
+        Label(deviceLabel, systemImage: "display")
+      }
+      .menuStyle(.borderlessButton).menuIndicator(.visible)
+      .padding(.horizontal, 14).frame(maxWidth: .infinity).frame(height: 42)
+      .background(jade.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+      .overlay(RoundedRectangle(cornerRadius: 12).stroke(jade.opacity(0.18)))
+      .accessibilityLabel("Windows PC").accessibilityValue(deviceLabel)
       TextField("00000000", text: $code)
         .textFieldStyle(.plain).font(.system(size: 28, weight: .medium, design: .monospaced))
         .tracking(6).multilineTextAlignment(.center)
@@ -154,21 +180,32 @@ private struct PairingView: View {
         }
       HStack(spacing: 10) {
         Image(systemName: "network").foregroundStyle(jade)
-        TextField("Windows IPv4 or Tailscale IP (optional)", text: $address)
+        TextField("Optional IPv4 or Tailscale address", text: $address)
           .textFieldStyle(.plain).accessibilityLabel("Optional Windows IPv4 address")
+        if !address.isEmpty {
+          Button {
+            address = ""
+          } label: {
+            Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+          }.buttonStyle(.plain).accessibilityLabel("Clear address")
+        }
       }.padding(.horizontal, 14).frame(height: 40)
         .background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 12))
       Group {
         if invalidIP {
           Text("Enter an IPv4 address or leave it blank for LAN discovery.")
+        } else if needsSelection {
+          Text("Several PCs are ready. Choose one above to pair.")
         } else if let message = app.pairingError {
           Text(message)
         } else if editingAddress {
           Text("Save the address without changing your pairing.")
+        } else if selected != nil {
+          Text("Only the selected PC will receive the pairing request.")
         } else if app.available {
-          Text("Pairing creates a new key and replaces your current PC.")
+          Text("LAN discovery stays on. Pairing replaces your saved PC.")
         } else {
-          Text("Leave the address blank to find your PC on the same LAN.")
+          Text("LAN discovery works automatically, even with a saved IP.")
         }
       }
       .font(.system(size: 12)).foregroundStyle(
@@ -181,7 +218,7 @@ private struct PairingView: View {
             .buttonStyle(.plain).padding(.horizontal, 12)
         }
         Button {
-          Task { await app.connect(code: code, destination: destination) }
+          Task { await app.connect(code: code, destination: destination, selected: selected) }
         } label: {
           Text(app.pairing ? "Connecting…" : editingAddress ? "Save address" : "Pair devices")
             .fontWeight(.semibold).foregroundStyle(.black)
@@ -189,13 +226,22 @@ private struct PairingView: View {
             .background(jade, in: RoundedRectangle(cornerRadius: 12))
         }
         .buttonStyle(.plain).keyboardShortcut(.defaultAction)
-        .disabled(invalidIP || (!editingAddress && code.count != 8))
-        .opacity(invalidIP || (!editingAddress && code.count != 8) ? 0.45 : 1)
+        .disabled(!canSubmit)
+        .opacity(canSubmit ? 1 : 0.75)
       }
     }
     .padding(.horizontal, 30).frame(height: 374)
     .disabled(app.pairing)
     .onAppear { focused = true }
+    .task(id: scanning) {
+      guard scanning else { return }
+      while !Task.isCancelled {
+        let devices = await Task.detached(priority: .utility) { Pairing.nearby() }.value
+        guard !Task.isCancelled else { return }
+        if nearby != devices { nearby = devices }
+        try? await Task.sleep(for: .seconds(2))
+      }
+    }
   }
 }
 

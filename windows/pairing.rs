@@ -38,6 +38,7 @@ pub fn load() -> Result<Option<Key>, &'static str> {
 }
 
 static INVITE: Mutex<Option<Invitation>> = Mutex::new(None);
+pub static DISCOVERABLE: AtomicBool = AtomicBool::new(false);
 static FAILED: AtomicBool = AtomicBool::new(false);
 
 pub fn generate() -> String {
@@ -74,8 +75,18 @@ pub fn progress() -> Progress {
 
 pub fn receive(socket: &UdpSocket, addr: SocketAddr, packet: &[u8]) -> Option<Key> {
     let mut guard = INVITE.lock().unwrap();
+    let invite = guard.as_mut()?;
+    if packet.starts_with(b"SHP1?") {
+        if DISCOVERABLE.load(Ordering::Relaxed)
+            && let Some(reply) =
+                invite.discovery_reply(packet, &soundhop::discovery::computer_name())
+        {
+            let _ = socket.send_to(&reply, addr);
+        }
+        return None;
+    }
     let mut result = None;
-    let reply = guard.as_mut()?.respond(packet, |key| {
+    let reply = invite.respond(packet, |key| {
         let ok = credential().is_ok_and(|entry| entry.set_secret(key).is_ok())
             && load() == Ok(Some(*key));
         if ok {

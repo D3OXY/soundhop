@@ -2,7 +2,7 @@ import AppKit
 import ServiceManagement
 import SwiftUI
 
-final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, ObservableObject {
   @Published private(set) var status = "Waiting for Windows"
   @Published private(set) var detail = "Looking for your PC on LAN and Tailscale."
   @Published private(set) var login = false
@@ -10,6 +10,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
   @Published private(set) var mute = true
   @Published private(set) var available = false
 
+  @Published private(set) var settingsVisible = false
   @Published var showingPairing = false
   @Published private(set) var pairing = false
   @Published private(set) var pairingError: String?
@@ -79,7 +80,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
   }
 
   @MainActor
-  func connect(code: String, destination: String) async {
+  func connect(code: String, destination: String, selected: Pairing.PC?) async {
     guard !pairing, let ip = Pairing.address(destination) else { return }
     pairing = true
     pairingError = nil
@@ -91,7 +92,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         key = stored
       } else {
         key = try await Task.detached(priority: .userInitiated) {
-          try Pairing.pair(code: code, ip: ip)
+          try Pairing.pair(code: code, ip: ip, selected: selected)
         }.value
       }
       address = destination
@@ -124,6 +125,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
       let host = NSHostingController(rootView: SettingsView(app: self))
       host.safeAreaRegions = []
       let panel = NSWindow(contentViewController: host)
+      panel.delegate = self
       panel.title = "Soundhop"
       panel.styleMask = [.titled, .closable, .fullSizeContentView]
       panel.titlebarAppearsTransparent = true
@@ -146,6 +148,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     }
     NSApp.activate(ignoringOtherApps: true)
     window?.makeKeyAndOrderFront(nil)
+    settingsVisible = true
+  }
+
+  func windowWillClose(_ notification: Notification) {
+    settingsVisible = false
   }
 
   private func show(_ text: String, _ subtitle: String) {
@@ -171,7 +178,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     let flags = sh_status()
     guard flags & 1 != 0 else {
       capture = nil
-      show("Waiting for Windows", "Looking for your PC on LAN and Tailscale.")
+      show(
+        "Waiting for Windows",
+        address.isEmpty
+          ? "Looking for your PC on the local network."
+          : "Checking the local network and your saved address.")
       schedule(0.8)
       return
     }
@@ -207,7 +218,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
       let holdingMute = capture?.muted == true && now < quietUntil
       try capture?.setMuted(mute && (playing || holdingMute))
       capture?.setActive(!quiet)
-      let path = flags & 4 != 0 ? "Tailscale" : "LAN"
+      let path: String
+      if flags & 4 == 0 {
+        path = "LAN"
+      } else if let ip = Pairing.address(address), (0x6440_0000...0x647F_FFFF).contains(ip) {
+        // Tailscale addresses use the shared 100.64.0.0/10 range.
+        path = "Tailscale"
+      } else {
+        path = "direct IP"
+      }
       if quiet {
         show("Ready to stream", "Connected via \(path) · No audio playing")
       } else if playing {

@@ -2,7 +2,9 @@
 #include <stdbool.h>
 #include <stddef.h>
 
-int32_t sh_pair(const uint8_t *code, uint32_t ip, uint8_t *key);
+typedef struct { uint32_t ip; char name[16]; } NearbyPC;
+size_t sh_discover(NearbyPC *pcs, size_t capacity);
+int32_t sh_pair(const uint8_t *code, uint32_t ip, bool selected, uint8_t *key);
 bool sh_start(const uint8_t *key, uint32_t tailscaleIP, bool enabled);
 void sh_enable(bool enabled);
 bool sh_quiet(void);
