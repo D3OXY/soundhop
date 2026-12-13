@@ -46,7 +46,10 @@ impl Player {
 
     fn push(&mut self, p: Packet) {
         let seq = p.seq;
-        if self.session != p.session || self.rate != p.rate || seq >= self.next + SLOTS as u64 {
+        if self.session != p.session
+            || self.rate != p.rate
+            || seq.saturating_sub(self.next) >= SLOTS as u64
+        {
             self.slots.fill_with(|| None);
             self.session = p.session;
             self.rate = p.rate;

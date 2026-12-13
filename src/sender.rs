@@ -2,7 +2,7 @@ use crate::wire::*;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
 use std::{
     net::{Ipv4Addr, SocketAddr, UdpSocket},
-    sync::atomic::{AtomicU8, AtomicU32, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
     time::{Duration, Instant},
 };
 
@@ -96,6 +96,8 @@ extern "C" fn sh_blocks() -> u32 {
     BLOCKS.load(Ordering::Relaxed)
 }
 
+static ENABLED: AtomicBool = AtomicBool::new(true);
+static SILENT_FRAMES: AtomicU32 = AtomicU32::new(0);
 static STATUS: AtomicU8 = AtomicU8::new(0);
 static INPUT: std::sync::OnceLock<Sender<Block>> = std::sync::OnceLock::new();
 
@@ -108,15 +110,31 @@ fn stream(
 ) {
     let mut link = Link::default();
     let mut next_ping = Instant::now();
+    let mut discovery_interval = PING;
     let mut packet = [0u8; 1200];
     let mut samples = [[0; 2]; FRAMES];
     let (mut pos, mut seq, mut rate) = (0, 0, 0);
     loop {
+        if !ENABLED.load(Ordering::Acquire) {
+            link = Link::default();
+            STATUS.store(0, Ordering::Relaxed);
+            pos = 0;
+            if input.recv().is_err() {
+                return;
+            }
+            next_ping = Instant::now();
+            discovery_interval = PING;
+            continue;
+        }
         let now = Instant::now();
-        if now >= next_ping {
-            link.current(now);
+        let probing = now >= next_ping;
+        if probing {
+            if link.current(now).is_some() {
+                discovery_interval = PING;
+            }
             link.ping(&socket, &codec, tail, discovery);
-            next_ping = now + PING;
+            next_ping = now + discovery_interval;
+            discovery_interval = (discovery_interval * 2).min(Duration::from_secs(2));
         }
         for _ in 0..16 {
             let Ok((n, addr)) = socket.recv_from(&mut packet) else {
@@ -126,6 +144,9 @@ fn stream(
                 && let Some(msg) = codec.open(&mut packet[..n])
             {
                 link.accept(msg, addr, tail, now);
+                if link.current(now).is_some() {
+                    next_ping = next_ping.min(now + PING);
+                }
             }
         }
         let route = link.current(now);
@@ -133,13 +154,34 @@ fn stream(
         let status = route.map_or(0, |r| {
             1 | ((r.playing as u8) << 1) | ((link_is_tail(r.addr, tail) as u8) << 2)
         });
+        if route.is_none() {
+            pos = 0;
+            SILENT_FRAMES.store(0, Ordering::Relaxed);
+        }
         STATUS.store(status, Ordering::Relaxed);
-        let block =
-            match input.recv_timeout(Duration::from_millis(if route.is_some() { 5 } else { 40 })) {
-                Ok(block) => block,
-                Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) => return,
-            };
+        // Audio delivery wakes the worker immediately. With no samples only
+        // the next probe or an expected reply needs to wake it.
+        let wait = if probing {
+            50
+        } else if route.is_some() {
+            150
+        } else {
+            500
+        };
+        let block = match input.recv_timeout(
+            next_ping
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(wait)),
+        ) {
+            Ok(block) => block,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
+        if block.len == 0 {
+            pos = 0;
+            next_ping = Instant::now();
+            continue;
+        }
         let Some(route) = route else {
             pos = 0;
             continue;
@@ -174,9 +216,9 @@ fn link_is_tail(addr: SocketAddr, tail: Option<Ipv4Addr>) -> bool {
     tail.is_some_and(|ip| addr.ip() == ip)
 }
 
-// The process owns one sender, which lives until the menu bar app exits.
+// The process owns one sender, which lives until the app exits.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn sh_start(key: *const [u8; 32], tail: u32) -> bool {
+unsafe extern "C" fn sh_start(key: *const [u8; 32], tail: u32, enabled: bool) -> bool {
     let Ok(socket) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) else {
         return false;
     };
@@ -188,6 +230,7 @@ unsafe extern "C" fn sh_start(key: *const [u8; 32], tail: u32) -> bool {
     if INPUT.set(tx).is_err() {
         return false;
     }
+    ENABLED.store(enabled, Ordering::Release);
     std::thread::spawn(move || {
         stream(
             socket,
@@ -205,11 +248,64 @@ extern "C" fn sh_status() -> u8 {
     STATUS.load(Ordering::Relaxed)
 }
 
+#[unsafe(no_mangle)]
+extern "C" fn sh_enable(enabled: bool) {
+    ENABLED.store(enabled, Ordering::Release);
+    STATUS.store(0, Ordering::Relaxed);
+    SILENT_FRAMES.store(0, Ordering::Relaxed);
+    if let Some(tx) = INPUT.get() {
+        // An empty block wakes the worker, including when parked on pause.
+        let _ = tx.try_send(Block {
+            frames: [[0.; 2]; BLOCK],
+            len: 0,
+            rate: 0,
+            captured: Instant::now(),
+        });
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn sh_quiet() -> bool {
+    SILENT_FRAMES.load(Ordering::Relaxed) == u32::MAX
+}
+
+// Keep a short tail so the receiver can play even a very short sound. Only
+// drop samples that would round to zero in both channels on the wire.
+fn suppress_silence(left: &[f32], right: &[f32], count: u32, rate: u32, state: &AtomicU32) -> bool {
+    if left.iter().chain(right).any(|v| v.abs() >= 0.5 / 32768.) {
+        state.store(0, Ordering::Relaxed);
+        return false;
+    }
+    let previous = state.load(Ordering::Relaxed);
+    if previous == u32::MAX {
+        return true;
+    }
+    let total = previous.saturating_add(count);
+    state.store(
+        if total >= rate / 5 { u32::MAX } else { total },
+        Ordering::Relaxed,
+    );
+    false
+}
+
 // Core Audio supplies either interleaved stereo or two planar channels.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn sh_submit(left: *const f32, right: *const f32, count: usize, rate: u32) {
     let Some(input) = INPUT.get() else { return };
     BLOCKS.fetch_add(1, Ordering::Relaxed);
+    let (l, r) = unsafe {
+        if right.is_null() {
+            (std::slice::from_raw_parts(left, count * 2), &[][..])
+        } else {
+            (
+                std::slice::from_raw_parts(left, count),
+                std::slice::from_raw_parts(right, count),
+            )
+        }
+    };
+    if suppress_silence(l, r, count as u32, rate, &SILENT_FRAMES) {
+        return;
+    }
     let captured = Instant::now();
     for start in (0..count).step_by(BLOCK) {
         let len = BLOCK.min(count - start);
@@ -221,13 +317,11 @@ unsafe extern "C" fn sh_submit(left: *const f32, right: *const f32, count: usize
         };
         for (i, frame) in block.frames[..len].iter_mut().enumerate() {
             let j = start + i;
-            unsafe {
-                *frame = if right.is_null() {
-                    [*left.add(2 * j), *left.add(2 * j + 1)]
-                } else {
-                    [*left.add(j), *right.add(j)]
-                };
-            }
+            *frame = if r.is_empty() {
+                [l[2 * j], l[2 * j + 1]]
+            } else {
+                [l[j], r[j]]
+            };
         }
         if input.try_send(block).is_err() {
             break;
@@ -238,6 +332,20 @@ unsafe extern "C" fn sh_submit(left: *const f32, right: *const f32, count: usize
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn silence_has_a_tail_and_resumes_on_first_quantizable_sample() {
+        let state = AtomicU32::new(0);
+        let quiet = [0.; 480];
+        for _ in 0..20 {
+            assert!(!suppress_silence(&quiet, &quiet, 480, 48000, &state));
+        }
+        assert!(suppress_silence(&quiet, &quiet, 480, 48000, &state));
+        let mut right = quiet;
+        right[479] = -0.5 / 32768.;
+        assert!(!suppress_silence(&quiet, &right, 480, 48000, &state));
+        assert!(!suppress_silence(&quiet, &quiet, 480, 48000, &state));
+    }
+
     #[test]
     fn prefers_lan_then_fails_over_and_expires_without_replay() {
         let mut link = Link {

@@ -1,36 +1,40 @@
 import AppKit
 import ServiceManagement
+import SwiftUI
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
-  private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-  private let menu = NSMenu()
-  private let status = NSMenuItem(title: "Starting…", action: nil, keyEquivalent: "")
-  private let login = NSMenuItem(
-    title: "Launch at Login", action: #selector(toggleLogin), keyEquivalent: "")
-  private let enable = NSMenuItem(
-    title: "Stream to Windows", action: #selector(toggleEnabled), keyEquivalent: "")
-  private let mute = NSMenuItem(
-    title: "Mute Mac While Streaming", action: #selector(toggleMute), keyEquivalent: "")
-  private let defaults = UserDefaults.standard
+final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
+  @Published private(set) var status = "Waiting for Windows"
+  @Published private(set) var detail = "Looking for your PC on LAN and Tailscale."
+  @Published private(set) var login = false
+  @Published private(set) var enabled = true
+  @Published private(set) var mute = true
+  @Published private(set) var available = false
+
+  private var window: NSWindow?
+  private var timer: Timer?
   private var capture: Capture?
   private var retry = Date.distantPast
   private var lastBlock = Date.distantPast
   private var lastCheck = Date.distantPast
+  private var quietUntil = Date.distantPast
   private var blocks: UInt32 = 0
   private var sleeping = false
 
   func applicationDidFinishLaunching(_ notification: Notification) {
+    let event = NSAppleEventManager.shared().currentAppleEvent
+    let loginLaunch =
+      event?.paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue
+      == OSType(keyAELaunchedAsLogInItem)
+      || event?.paramDescriptor(forKeyword: AEKeyword(keyAELaunchedAsLogInItem)) != nil
+    let defaults = UserDefaults.standard
     defaults.register(defaults: ["mute": true, "enabled": true])
-    menu.delegate = self
-    for entry in [
-      status, .separator(), enable, mute, .separator(), login,
-      NSMenuItem(title: "Quit Soundhop", action: #selector(quit), keyEquivalent: "q"),
-    ] {
-      entry.target = self
-      menu.addItem(entry)
-    }
-    item.menu = menu
-    show("Waiting for Windows")
+    mute = defaults.bool(forKey: "mute")
+    enabled = defaults.bool(forKey: "enabled")
+    start()
+    if !loginLaunch { showSettings() }
+  }
+
+  private func start() {
     let resources = Bundle.main.resourceURL!
     let ip =
       (try? String(contentsOf: resources.appendingPathComponent("destination"), encoding: .utf8))
@@ -40,44 +44,95 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     guard let key = try? Data(contentsOf: resources.appendingPathComponent("soundhop.key")),
       key.count == 32,
       key.withUnsafeBytes({
-        sh_start($0.bindMemory(to: UInt8.self).baseAddress, UInt32(bigEndian: addr.s_addr))
+        sh_start($0.bindMemory(to: UInt8.self).baseAddress, UInt32(bigEndian: addr.s_addr), enabled)
       })
     else {
-      show("Startup failed · Check pairing key and network")
-      enable.action = nil
-      mute.action = nil
+      show("Couldn’t start Soundhop", "Check the pairing key and network, then reopen Soundhop.")
       return
     }
+    available = true
     let center = NSWorkspace.shared.notificationCenter
     center.addObserver(
       self, selector: #selector(sleep), name: NSWorkspace.willSleepNotification, object: nil)
     center.addObserver(
       self, selector: #selector(wake), name: NSWorkspace.didWakeNotification, object: nil)
-    let timer = Timer(
-      timeInterval: 0.2, target: self, selector: #selector(tick), userInfo: nil, repeats: true)
-    RunLoop.main.add(timer, forMode: .common)
     tick()
   }
 
-  private func show(_ text: String, streaming: Bool = false) {
-    if status.title == text { return }
-    status.title = text
-    item.button?.toolTip = "Soundhop · \(text)"
-    item.button?.image = NSImage(
-      systemSymbolName: streaming ? "waveform.circle.fill" : "waveform.circle",
-      accessibilityDescription: "Soundhop")
+  func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool
+  {
+    showSettings()
+    return false
+  }
+
+  func applicationDidBecomeActive(_ notification: Notification) {
+    login = SMAppService.mainApp.status == .enabled
+  }
+
+  func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+  private func showSettings() {
+    login = SMAppService.mainApp.status == .enabled
+    if window == nil {
+      let host = NSHostingController(rootView: SettingsView(app: self))
+      host.safeAreaRegions = []
+      let panel = NSWindow(contentViewController: host)
+      panel.title = "Soundhop"
+      panel.styleMask = [.titled, .closable, .fullSizeContentView]
+      panel.titlebarAppearsTransparent = true
+      panel.titleVisibility = .hidden
+      panel.isReleasedWhenClosed = false
+      panel.setContentSize(host.view.fittingSize)
+      panel.appearance = NSAppearance(named: .darkAqua)
+      panel.isMovableByWindowBackground = true
+      panel.backgroundColor = NSColor(srgbRed: 0.062, green: 0.071, blue: 0.084, alpha: 1)
+      window = panel
+    }
+    let screen =
+      NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
+    if let panel = window, let frame = screen?.visibleFrame {
+      panel.contentView?.layoutSubtreeIfNeeded()
+      panel.setFrameOrigin(
+        NSPoint(
+          x: (frame.midX - panel.frame.width / 2).rounded(),
+          y: (frame.midY - panel.frame.height / 2).rounded()))
+    }
+    NSApp.activate(ignoringOtherApps: true)
+    window?.makeKeyAndOrderFront(nil)
+  }
+
+  private func show(_ text: String, _ subtitle: String) {
+    if status != text { status = text }
+    if detail != subtitle { detail = subtitle }
+  }
+
+  private func schedule(_ delay: TimeInterval) {
+    let next = Timer(
+      timeInterval: delay, target: self, selector: #selector(tick), userInfo: nil, repeats: false)
+    next.tolerance = delay * 0.1
+    timer = next
+    RunLoop.main.add(next, forMode: .common)
   }
 
   @objc private func tick() {
-    let flags = sh_status()
-    let enabled = defaults.bool(forKey: "enabled")
-    guard enabled, !sleeping, flags & 1 != 0 else {
+    timer?.invalidate()
+    guard available, enabled, !sleeping else {
       capture = nil
-      show(enabled ? "Waiting for Windows" : "Streaming paused")
+      if available { show("Streaming paused", "Audio stays on this Mac.") }
+      return
+    }
+    let flags = sh_status()
+    guard flags & 1 != 0 else {
+      capture = nil
+      show("Waiting for Windows", "Looking for your PC on LAN and Tailscale.")
+      schedule(0.8)
       return
     }
     let now = Date()
-    guard now >= retry else { return }
+    guard now >= retry else {
+      schedule(retry.timeIntervalSince(now))
+      return
+    }
     if blocks != sh_blocks() {
       blocks = sh_blocks()
       lastBlock = now
@@ -92,44 +147,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         try newCapture.start()
         capture = newCapture
         lastBlock = Date()
-        show("Connecting to Windows…")
+        quietUntil = .distantPast
+        show("Connecting to Windows", "Starting system audio capture…")
+        schedule(0.2)
         return
       }
+      let quiet = sh_quiet()
       let playing = flags & 2 != 0
-      try capture?.setMuted(playing && defaults.bool(forKey: "mute"))
+      // The receiver stops reporting playback when silence is suppressed.
+      // Preserve an existing mute briefly while fresh audio reaches Windows.
+      if quiet { quietUntil = now.addingTimeInterval(1.0) }
+      let holdingMute = capture?.muted == true && now < quietUntil
+      try capture?.setMuted(mute && (playing || holdingMute))
+      capture?.setActive(!quiet)
       let path = flags & 4 != 0 ? "Tailscale" : "LAN"
-      let local = capture?.muted == true ? "Mac muted" : "Mac playing"
-      show(
-        playing ? "Windows via \(path) · \(local)" : "Waiting for playback · \(path)",
-        streaming: playing)
+      if quiet {
+        show("Ready to stream", "Connected via \(path) · No audio playing")
+      } else if playing {
+        let local = capture?.muted == true ? "Mac muted" : "Mac playing"
+        show("Streaming to Windows", "Connected via \(path) · \(local)")
+      } else {
+        show("Waiting for playback", "Connected to Windows via \(path)")
+      }
+      schedule(quiet ? 0.5 : 0.2)
     } catch {
       capture = nil
-      show("\(error) · Retrying")
+      show("Retrying capture", "\(error)")
       retry = Date().addingTimeInterval(5)
+      schedule(5)
     }
   }
 
-  func menuNeedsUpdate(_ menu: NSMenu) {
-    enable.state = defaults.bool(forKey: "enabled") ? .on : .off
-    mute.state = defaults.bool(forKey: "mute") ? .on : .off
-    login.state = SMAppService.mainApp.status == .enabled ? .on : .off
-  }
-
-  @objc private func toggleMute() {
-    defaults.set(!defaults.bool(forKey: "mute"), forKey: "mute")
+  func setMute(_ value: Bool) {
+    mute = value
+    UserDefaults.standard.set(value, forKey: "mute")
     tick()
   }
 
-  @objc private func toggleEnabled() {
-    defaults.set(!defaults.bool(forKey: "enabled"), forKey: "enabled")
+  func setEnabled(_ value: Bool) {
+    enabled = value
+    UserDefaults.standard.set(value, forKey: "enabled")
+    if !value { capture = nil }
+    sh_enable(value)
     retry = .distantPast
     tick()
   }
 
-  @objc private func toggleLogin() {
+  func setLogin(_ value: Bool) {
     do {
       let app = SMAppService.mainApp
-      if app.status == .enabled {
+      if !value {
         try app.unregister()
       } else if app.status == .requiresApproval {
         SMAppService.openSystemSettingsLoginItems()
@@ -139,17 +206,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     } catch {
       NSAlert(error: error).runModal()
     }
+    login = SMAppService.mainApp.status == .enabled
   }
 
   @objc private func sleep() {
     sleeping = true
     capture = nil
+    timer?.invalidate()
+    sh_enable(false)
   }
+
   @objc private func wake() {
     sleeping = false
-    retry = Date().addingTimeInterval(1.5)
+    if enabled { sh_enable(true) }
+    tick()
   }
-  @objc private func quit() { NSApp.terminate(nil) }
+
   func applicationWillTerminate(_ notification: Notification) { capture = nil }
 }
 

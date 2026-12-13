@@ -89,6 +89,16 @@ final class Capture {
         }
       }, "Attach capture callback")
     try check(AudioDeviceStart(device, proc), "Start capture")
+    setActive(true)
+  }
+
+  func setActive(_ active: Bool) {
+    guard active != (activity != nil) else { return }
+    if let activity {
+      ProcessInfo.processInfo.endActivity(activity)
+      self.activity = nil
+      return
+    }
     activity = ProcessInfo.processInfo.beginActivity(
       options: .userInitiatedAllowingIdleSystemSleep, reason: "Streaming system audio to Windows")
   }

@@ -1,18 +1,22 @@
 # Soundhop
 
-Send system audio from an Apple Silicon Mac running macOS 14.2 or later to the default output on a Windows 10 or 11 x64 PC. The menu bar app and tray app are paired when built. No account or server is required.
+Send system audio from an Apple Silicon Mac running macOS 14.2 or later to the default output on a Windows 10 or 11 x64 PC. The Mac background app and Windows tray app are paired when built. No account or server is required.
 
 ## First run
 
 1. Transfer `dist/Soundhop-Windows.zip` privately to the PC. Extract both files into a permanent folder. Run `Soundhop.exe` with `soundhop.key` beside it. Allow incoming UDP on the trusted network you use. Click the teal waveform in the notification area to enable **Launch at sign-in**.
-2. Put `dist/Soundhop.app` in your user Applications folder and open it. Allow local network access and system audio recording when prompted. Recording permission is requested when the paired receiver is found. Use the waveform in the menu bar to enable **Launch at Login**.
-3. Play audio on the Mac. Once the receiver renders the stream, the Mac menu shows the active network path and local playback state. Turn off **Mute Mac While Streaming** for simultaneous playback. Turn off **Stream to Windows** to pause capture.
+2. Put `dist/Soundhop.app` in your user Applications folder and open it. Allow local network access and system audio recording when prompted. Recording permission is requested when the paired receiver is found. Turn on **Launch at login** in Settings if desired.
+3. Play audio on the Mac. Once the receiver renders the stream, the Settings window shows the active network path and local playback state. Turn off **Mute Mac** for simultaneous playback. Turn off **Stream to Windows** to stop capture and network discovery.
+
+Close the Mac window to keep streaming in the background. Reopen Soundhop from Spotlight or Applications to show Settings on the active display. **Quit Soundhop** stops the app. There is no Mac menu bar or Dock icon.
 
 Launch at login is opt-in on each machine. Keep both builds private. Each contains the same secret, and anyone who has it can impersonate either endpoint. The Mac build is ad hoc signed. The Windows executable is unsigned.
 
 ## Connection and recovery
 
 The Mac sends authenticated discovery probes over IPv4 LAN broadcast and to the optional Tailscale address. LAN takes precedence. Windows listens on UDP 48573 and replies to the Mac's ephemeral port. All messages use XChaCha20-Poly1305 with a fresh random nonce. The sender waits for a fresh response before starting capture and for Windows audio callback feedback before suppressing local playback. A lost route expires after 1.1 seconds. Connectivity can briefly interrupt playback during a route change.
+
+While disconnected, discovery backs off to one probe per destination every two seconds. During digital silence, the Mac keeps the tap active to catch the next sound but stops sending PCM after a 200 ms tail. Connection probes continue. Windows releases the playback device after 1.5 seconds without audio and opens it again on the next authenticated audio packet.
 
 Core Audio captures the global stereo mix. Soundhop uses the tap's mute behavior and leaves the system volume untouched. Windows follows the default playback device via WASAPI. The stream uses stereo PCM16 at the capture rate, about 1.54 Mbps of audio at 48 kHz. The receiver reorders packets, fills gaps with silence, adjusts buffering from 24 to 64 ms, and resamples for the output device. Actual latency also depends on the network and hardware.
 
@@ -24,7 +28,7 @@ Core Audio captures the global stereo mix. Soundhop uses the tap's mute behavior
 
 ## Build on Apple Silicon
 
-Use Xcode, Rust via rustup, Python 3, and cargo-xwin with LLVM and LLD available. The first cross-build downloads Microsoft's SDK and runtime files. The build script pins the Windows SDK selection to 10.0.22621.
+Use Xcode, Rust via rustup, Python 3, ImageMagick 7, and cargo-xwin with LLVM and LLD available. The first cross-build downloads Microsoft's SDK and runtime files. The build script pins the Windows SDK selection to 10.0.22621.
 
 ```sh
 rustup target add x86_64-pc-windows-msvc

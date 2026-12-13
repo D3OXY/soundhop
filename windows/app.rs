@@ -27,14 +27,26 @@ pub fn run() {
     let Ok(socket) = UdpSocket::bind(("0.0.0.0", PORT)) else {
         return tray::error("Could not open UDP port 48573. Soundhop may already be running.");
     };
-    if socket
-        .set_read_timeout(Some(Duration::from_millis(100)))
-        .is_err()
-    {
-        return tray::error("Could not configure the network socket.");
-    }
     std::thread::spawn(move || listen(socket, key));
     tray::run();
+}
+
+fn receive(socket: &UdpSocket, receiver: &mut Receiver, buf: &mut [u8]) -> Instant {
+    let result = socket.recv_from(buf);
+    let now = Instant::now();
+    receiver.tick(now);
+    match result {
+        Ok((len, addr)) => receiver.receive(socket, addr, &mut buf[..len], now),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock
+                    | std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::ConnectionReset
+            ) => {}
+        Err(_) => std::thread::sleep(Duration::from_millis(100)),
+    }
+    now
 }
 
 fn listen(socket: UdpSocket, key: [u8; 32]) {
@@ -42,6 +54,20 @@ fn listen(socket: UdpSocket, key: [u8; 32]) {
     let mut buf = [0u8; 1200];
     loop {
         let (mut receiver, player) = Receiver::new(&key);
+        // Keep the audio device free until the first authenticated audio packet.
+        tray::status("Waiting for Mac");
+        if socket.set_read_timeout(None).is_err() {
+            return tray::error("Could not configure the network socket.");
+        }
+        while !receiver.has_audio() {
+            receive(&socket, &mut receiver, &mut buf);
+        }
+        if socket
+            .set_read_timeout(Some(Duration::from_millis(250)))
+            .is_err()
+        {
+            return tray::error("Could not configure the network socket.");
+        }
         let failed = Arc::new(AtomicBool::new(false));
         let heartbeat = Arc::new(AtomicBool::new(false));
         let output = host.default_output_device().and_then(|device| {
@@ -70,19 +96,9 @@ fn listen(socket: UdpSocket, key: [u8; 32]) {
         let mut check = Instant::now();
         let mut last_callback = check;
         while !failed.load(Ordering::Relaxed) {
-            let result = socket.recv_from(&mut buf);
-            let now = Instant::now();
-            receiver.tick(now);
-            match result {
-                Ok((len, addr)) => receiver.receive(&socket, addr, &mut buf[..len], now),
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::WouldBlock
-                            | std::io::ErrorKind::TimedOut
-                            | std::io::ErrorKind::ConnectionReset
-                    ) => {}
-                Err(_) => std::thread::sleep(Duration::from_millis(100)),
+            let now = receive(&socket, &mut receiver, &mut buf);
+            if !receiver.has_audio() {
+                break;
             }
             if now >= check {
                 if heartbeat.swap(false, Ordering::Relaxed) {
