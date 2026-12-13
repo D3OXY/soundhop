@@ -23,15 +23,28 @@ pub fn run() {
         Err(message) => return tray::error(message),
     };
     std::thread::spawn(move || listen(socket, key));
-    tray::run();
+    tray::run(key.is_none());
 }
 
-fn receive(socket: &UdpSocket, receiver: &mut Receiver, buf: &mut [u8]) -> Instant {
+fn receive(
+    socket: &UdpSocket,
+    mut receiver: Option<&mut Receiver>,
+    buf: &mut [u8],
+) -> Option<[u8; 32]> {
     let result = socket.recv_from(buf);
     let now = Instant::now();
-    receiver.tick(now);
+    if let Some(rx) = receiver.as_mut() {
+        rx.tick(now);
+    }
     match result {
-        Ok((len, addr)) => receiver.receive(socket, addr, &mut buf[..len], now),
+        Ok((len, addr)) if buf[..len].starts_with(b"SHP1") => {
+            return crate::pairing::receive(socket, addr, &buf[..len]);
+        }
+        Ok((len, addr)) => {
+            if let Some(rx) = receiver {
+                rx.receive(socket, addr, &mut buf[..len], now);
+            }
+        }
         Err(e)
             if matches!(
                 e.kind(),
@@ -41,21 +54,31 @@ fn receive(socket: &UdpSocket, receiver: &mut Receiver, buf: &mut [u8]) -> Insta
             ) => {}
         Err(_) => std::thread::sleep(Duration::from_millis(100)),
     }
-    now
+    None
 }
 
-fn listen(socket: UdpSocket, key: [u8; 32]) {
+fn listen(socket: UdpSocket, mut key: Option<[u8; 32]>) {
     let host = cpal::default_host();
     let mut buf = [0u8; 1200];
-    loop {
-        let (mut receiver, player) = Receiver::new(&key);
+    'sessions: loop {
         // Keep the audio device free until the first authenticated audio packet.
         tray::status("Waiting for Mac");
         if socket.set_read_timeout(None).is_err() {
             return tray::error("Could not configure the network socket.");
         }
+        let Some(current) = key else {
+            tray::status("Pair with a Mac to start");
+            while key.is_none() {
+                key = receive(&socket, None, &mut buf);
+            }
+            continue;
+        };
+        let (mut receiver, player) = Receiver::new(&current);
         while !receiver.has_audio() {
-            receive(&socket, &mut receiver, &mut buf);
+            if let Some(new_key) = receive(&socket, Some(&mut receiver), &mut buf) {
+                key = Some(new_key);
+                continue 'sessions;
+            }
         }
         if socket
             .set_read_timeout(Some(Duration::from_millis(250)))
@@ -91,7 +114,11 @@ fn listen(socket: UdpSocket, key: [u8; 32]) {
         let mut check = Instant::now();
         let mut last_callback = check;
         while !failed.load(Ordering::Relaxed) {
-            let now = receive(&socket, &mut receiver, &mut buf);
+            if let Some(new_key) = receive(&socket, Some(&mut receiver), &mut buf) {
+                key = Some(new_key);
+                continue 'sessions;
+            }
+            let now = Instant::now();
             if !receiver.has_audio() {
                 break;
             }

@@ -4,7 +4,7 @@
 #[path = "../../windows/app.rs"]
 mod app;
 
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 #[path = "../../windows/pairing.rs"]
 mod pairing;
 

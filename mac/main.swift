@@ -10,6 +10,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
   @Published private(set) var mute = true
   @Published private(set) var available = false
 
+  @Published var showingPairing = false
+  @Published private(set) var pairing = false
+  @Published private(set) var pairingError: String?
+  @Published private(set) var address = ""
+
   private var window: NSWindow?
   private var timer: Timer?
   private var capture: Capture?
@@ -30,39 +35,75 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     defaults.register(defaults: ["mute": true, "enabled": true])
     mute = defaults.bool(forKey: "mute")
     enabled = defaults.bool(forKey: "enabled")
-    start()
-    if !loginLaunch { showSettings() }
-  }
-
-  private func start() {
-    let resources = Bundle.main.resourceURL!
-    let ip =
-      (try? String(contentsOf: resources.appendingPathComponent("destination"), encoding: .utf8))
-      ?? ""
-    var addr = in_addr()
-    _ = inet_pton(AF_INET, ip.trimmingCharacters(in: .whitespacesAndNewlines), &addr)
-    let key: Data
-    do {
-      key = try Pairing.load()
-    } catch {
-      show("Pairing unavailable", String(describing: error))
-      return
-    }
-    guard
-      key.withUnsafeBytes({
-        sh_start($0.bindMemory(to: UInt8.self).baseAddress, UInt32(bigEndian: addr.s_addr), enabled)
-      })
-    else {
-      show("Couldn’t start Soundhop", "Check your network and reopen Soundhop.")
-      return
-    }
-    available = true
     let center = NSWorkspace.shared.notificationCenter
     center.addObserver(
       self, selector: #selector(sleep), name: NSWorkspace.willSleepNotification, object: nil)
     center.addObserver(
       self, selector: #selector(wake), name: NSWorkspace.didWakeNotification, object: nil)
+    address = defaults.string(forKey: "receiverAddress") ?? ""
+    do {
+      if let key = try Pairing.load() {
+        start(key: key, ip: Pairing.address(address) ?? 0)
+      } else {
+        showingPairing = true
+      }
+    } catch {
+      show("Pairing unavailable", String(describing: error))
+    }
+    if !loginLaunch { showSettings() }
+  }
+
+  @discardableResult
+  private func start(key: Data, ip: UInt32) -> Bool {
+    timer?.invalidate()
+    capture = nil
+    guard
+      key.withUnsafeBytes({
+        sh_start($0.bindMemory(to: UInt8.self).baseAddress, ip, enabled && !sleeping)
+      })
+    else {
+      sh_enable(false)
+      available = false
+      show("Couldn’t start Soundhop", "Check your network and reopen Soundhop.")
+      return false
+    }
+    available = true
+    retry = .distantPast
     tick()
+    return true
+  }
+
+  func editPairing() {
+    pairingError = nil
+    showingPairing = true
+  }
+
+  @MainActor
+  func connect(code: String, destination: String) async {
+    guard !pairing, let ip = Pairing.address(destination) else { return }
+    pairing = true
+    pairingError = nil
+    defer { pairing = false }
+    do {
+      let key: Data
+      if code.isEmpty {
+        guard let stored = try Pairing.load() else { throw Pairing.Failure.invalid }
+        key = stored
+      } else {
+        key = try await Task.detached(priority: .userInitiated) {
+          try Pairing.pair(code: code, ip: ip)
+        }.value
+      }
+      address = destination
+      UserDefaults.standard.set(destination, forKey: "receiverAddress")
+      if start(key: key, ip: ip) {
+        showingPairing = false
+      } else {
+        pairingError = detail
+      }
+    } catch {
+      pairingError = String(describing: error)
+    }
   }
 
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool
@@ -229,18 +270,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
   }
 
   func applicationWillTerminate(_ notification: Notification) { capture = nil }
-}
-
-if CommandLine.arguments.dropFirst().first == "--import-pairing" {
-  do {
-    let data = FileHandle.standardInput.readData(ofLength: 33)
-    try Pairing.importKey(data)
-    print("Verified Soundhop pairing in Keychain.")
-    exit(0)
-  } catch {
-    FileHandle.standardError.write(Data("\(error)\n".utf8))
-    exit(1)
-  }
 }
 
 let app = NSApplication.shared

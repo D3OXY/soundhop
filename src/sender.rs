@@ -99,7 +99,12 @@ extern "C" fn sh_blocks() -> u32 {
 static ENABLED: AtomicBool = AtomicBool::new(true);
 static SILENT_FRAMES: AtomicU32 = AtomicU32::new(0);
 static STATUS: AtomicU8 = AtomicU8::new(0);
-static INPUT: std::sync::OnceLock<Sender<Block>> = std::sync::OnceLock::new();
+struct Worker {
+    input: Sender<Block>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+static WORKER: std::sync::RwLock<Option<Worker>> = std::sync::RwLock::new(None);
 
 fn stream(
     socket: UdpSocket,
@@ -216,7 +221,8 @@ fn link_is_tail(addr: SocketAddr, tail: Option<Ipv4Addr>) -> bool {
     tail.is_some_and(|ip| addr.ip() == ip)
 }
 
-// The process owns one sender, which lives until the app exits.
+// Replace the active sender only after opening the new socket. Dropping its
+// queue wakes a parked worker as well as a running one.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn sh_start(key: *const [u8; 32], tail: u32, enabled: bool) -> bool {
     let Ok(socket) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) else {
@@ -227,11 +233,15 @@ unsafe extern "C" fn sh_start(key: *const [u8; 32], tail: u32, enabled: bool) ->
     }
     let codec = Codec::new(unsafe { &*key });
     let (tx, rx) = bounded(12);
-    if INPUT.set(tx).is_err() {
-        return false;
+    let mut worker = WORKER.write().unwrap();
+    if let Some(old) = worker.take() {
+        drop(old.input);
+        let _ = old.thread.join();
     }
+    STATUS.store(0, Ordering::Relaxed);
+    SILENT_FRAMES.store(0, Ordering::Relaxed);
     ENABLED.store(enabled, Ordering::Release);
-    std::thread::spawn(move || {
+    let thread = std::thread::spawn(move || {
         stream(
             socket,
             codec,
@@ -240,6 +250,7 @@ unsafe extern "C" fn sh_start(key: *const [u8; 32], tail: u32, enabled: bool) ->
             rx,
         )
     });
+    *worker = Some(Worker { input: tx, thread });
     true
 }
 
@@ -253,9 +264,9 @@ extern "C" fn sh_enable(enabled: bool) {
     ENABLED.store(enabled, Ordering::Release);
     STATUS.store(0, Ordering::Relaxed);
     SILENT_FRAMES.store(0, Ordering::Relaxed);
-    if let Some(tx) = INPUT.get() {
+    if let Some(worker) = WORKER.read().unwrap().as_ref() {
         // An empty block wakes the worker, including when parked on pause.
-        let _ = tx.try_send(Block {
+        let _ = worker.input.try_send(Block {
             frames: [[0.; 2]; BLOCK],
             len: 0,
             rate: 0,
@@ -291,7 +302,12 @@ fn suppress_silence(left: &[f32], right: &[f32], count: u32, rate: u32, state: &
 // Core Audio supplies either interleaved stereo or two planar channels.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn sh_submit(left: *const f32, right: *const f32, count: usize, rate: u32) {
-    let Some(input) = INPUT.get() else { return };
+    let Ok(worker) = WORKER.try_read() else {
+        return;
+    };
+    let Some(Worker { input, .. }) = worker.as_ref() else {
+        return;
+    };
     BLOCKS.fetch_add(1, Ordering::Relaxed);
     let (l, r) = unsafe {
         if right.is_null() {

@@ -1,3 +1,4 @@
+pub mod pairing;
 mod wire;
 pub use wire::PORT;
 
