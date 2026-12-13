@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and test on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Set up Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy --no-self-update
+      - run: cargo +stable fmt --check
+      - run: cargo +stable clippy --locked --all-targets -- -D warnings
+      - run: cargo +stable test --locked
+      - name: Build and verify the Mac app
+        if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          RUSTUP_TOOLCHAIN: stable
+        run: |
+          command -v magick || brew install imagemagick
+          ./build.sh --mac-only
+      - name: Build the Windows app with its icon and pairing dialog
+        if: runner.os == 'Windows'
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        shell: bash
+        run: |
+          magick assets/Soundhop.png -define icon:auto-resize=256,128,64,48,32,24,16 target/Soundhop.ico
+          cp windows/Soundhop.rc target/
+          (cd target && MSYS2_ARG_CONV_EXCL='*' llvm-rc /no-preprocess /FO Soundhop.res Soundhop.rc)
+          cargo +stable rustc --release --locked --bin soundhop -- -C link-arg=target/Soundhop.res

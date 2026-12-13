@@ -1,0 +1,39 @@
+name: Bug report
+description: Report a problem with pairing, playback or the apps
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For vulnerabilities, [report privately](https://github.com/D3OXY/soundhop/security/advisories/new).
+        Remove codes, keys, addresses and device names from text and screenshots.
+  - type: input
+    id: versions
+    attributes:
+      label: Soundhop and OS versions
+      description: Include both app versions, macOS version and Windows version.
+    validations:
+      required: true
+  - type: dropdown
+    id: connection
+    attributes:
+      label: Network
+      options:
+        - Same LAN
+        - Tailscale
+        - Both
+        - Other or unknown
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Include what each app showed and which playback device was in use.
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected and actual behavior
+    validations:
+      required: true

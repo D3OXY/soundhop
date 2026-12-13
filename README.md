@@ -1,55 +1,82 @@
-# Soundhop
+<p align="center">
+  <img src="assets/Soundhop.png" alt="" width="100">
+</p>
 
-Send system audio from an Apple Silicon Mac running macOS 14.2 or later to the default output on a Windows 10 or 11 x64 PC. The Mac background app and Windows tray app use a shared 32-byte pairing key stored in the macOS login Keychain and Windows Credential Manager. No account or server is required.
+<h1 align="center">Soundhop</h1>
 
-## Pair a PC
+<p align="center">
+  Play your Mac’s system audio through your Windows PC.<br>
+  Use the speakers or headphones already connected to your PC.
+</p>
 
-1. On Windows, extract `dist/Soundhop-Windows.zip` to a permanent folder and launch `Soundhop.exe`. Allow incoming UDP on your trusted network. On first launch the PC displays an eight-digit code. Open **Pair with Mac** from the waveform tray icon to generate another one.
-2. On the Mac, move `dist/Soundhop.app` into Applications and open it. Allow local network access. Choose **Pair with Windows** if Settings is already open. In **Automatic** mode, Soundhop looks for nearby PCs. Select a specific PC from the menu if several are available, then enter the code displayed on that PC.
-3. Click **Pair devices**. Soundhop discovers the PC automatically on the same LAN. In Automatic mode, if you enter a Windows IPv4 or Tailscale address, Soundhop tries it first and adds LAN discovery after 700 ms without a reply. You can leave a Tailscale address saved even when Tailscale is off.
-4. Approve system audio recording on the Mac when prompted. Once Windows renders audio, the Mac shows the active route and mutes local playback by default. Turn off **Mute Mac** for simultaneous playback. Turn off **Stream to Windows** to stop capture and discovery.
+<p align="center">
+  <a href="https://github.com/D3OXY/soundhop/releases/tag/v0.4.1">Download 0.4.1 Beta</a> ·
+  <a href="#pair-your-devices">Pair your devices</a> ·
+  <a href="CONTRIBUTING.md">Build from source</a> ·
+  <a href="LICENSE">MIT license</a>
+</p>
 
-The Mac looks for names only while the pairing screen is open. Windows replies with the PC name to discovery requests while its code is active. Clear **Share this PC's name during pairing** to hide the name for that session. Automatic pairing still works by code. Selecting a named PC sends the pairing request only to its LAN address. The optional address is saved separately for streaming. Always check the code on the intended PC because discovered names are unverified.
+<p align="center">
+  <img src="docs/streaming.png" alt="Soundhop streaming over LAN with local playback muted" width="45%">
+  &nbsp;
+  <img src="docs/pairing.png" alt="Soundhop looking for a Windows PC on the local network" width="45%">
+</p>
 
-Codes expire after two minutes and accept up to five distinct attempts. Keep the code private. Close the code window on Windows to cancel or use **New code** to start over. The apps use SPAKE2 and derive a new audio key and separate confirmation values with HKDF-SHA256. No long-term key or one-time code is sent over the network or bundled with the apps.
+Soundhop sends the full stereo mix from one Mac to one Windows PC. It finds your PC on the local network, reconnects after sleep, and follows the default Windows playback device. Audio travels directly between the two apps. You don’t need a Soundhop account, a virtual audio driver, or a server.
 
-**Reinstalling Windows or changing PCs** — repeat the pairing steps. Pairing replaces the single saved connection on both devices. If either device fails to save, open a fresh code and pair again. No credentials need to be copied or manually removed. To update just the fallback address, open **Pair with Windows**, change the address, leave the code empty, and select **Save address**.
+## Install
 
-Close the Mac window to keep streaming in the background. Reopen Soundhop from Spotlight or Applications to show Settings on the active display. **Quit Soundhop** stops the app. There is no Mac menu bar or Dock icon.
+Download both ZIPs from the [GitHub release](https://github.com/D3OXY/soundhop/releases/tag/v0.4.1). The source archives on that page are for developers.
 
-Launch at login is opt-in on each machine. Anyone with a copy of the pairing key can impersonate either endpoint. The Mac build is ad hoc signed and Keychain may request access again after an update. The Windows executable is unsigned.
+| Device | Download | Setup |
+| --- | --- | --- |
+| Apple silicon Mac · macOS 14.2 or later | [Mac app](https://github.com/D3OXY/soundhop/releases/download/v0.4.1/Soundhop-macOS-arm64.zip) | Unzip, move `Soundhop.app` to Applications, and open it. |
+| Windows 10 or 11 · x64 | [Windows app](https://github.com/D3OXY/soundhop/releases/download/v0.4.1/Soundhop-Windows-x64.zip) | Extract the ZIP to a permanent folder and run `Soundhop.exe`. Look for the waveform in the system tray. |
 
-## Connection and recovery
+**Beta builds** use an ad hoc Mac signature and an unsigned Windows executable. The Mac app is not notarized. Both systems may show a warning. Check the [SHA-256 checksums](https://github.com/D3OXY/soundhop/releases/download/v0.4.1/SHA256SUMS.txt) and the download source before opening. See [Apple’s guidance](https://support.apple.com/en-us/102445) for Mac app warnings.
 
-The Mac sends authenticated discovery probes over IPv4 LAN broadcast and to the optional Tailscale address. LAN takes precedence. Windows listens on UDP 48573 and replies to the Mac's ephemeral port. After pairing, discovery and audio messages use XChaCha20-Poly1305 with a fresh random nonce. The sender waits for a fresh response before starting capture and for Windows audio callback feedback before suppressing local playback. A lost route expires after 1.1 seconds. Connectivity can briefly interrupt playback during a route change.
+## Pair your devices
 
-While disconnected, discovery backs off to one probe per destination every two seconds. During digital silence, the Mac keeps the tap active to catch the next sound but stops sending PCM after a 200 ms tail. Connection probes continue. Windows releases the playback device after 1.5 seconds without audio and opens it again on the next authenticated audio packet.
+1. **On Windows**, choose **Pair with Mac** from the tray. The code window opens automatically on first launch. Allow Soundhop through the firewall on your trusted network.
+2. **On the Mac**, open **Pair with Windows**. Leave **Automatic** selected and the address blank for LAN discovery. If you see several PCs, select the intended one by name.
+3. **Enter the eight-digit code** displayed on that PC and click **Pair devices**. A code lasts two minutes and allows five distinct attempts. Use **New code** to start again.
+4. **Play something on your Mac.** Allow Local Network and system audio recording when macOS asks. Once Windows starts rendering audio, the Mac mutes its own speakers by default.
 
-Core Audio captures the global stereo mix. Soundhop uses the tap's mute behavior and leaves the system volume untouched. Windows follows the default playback device via WASAPI. The stream uses stereo PCM16 at the capture rate, about 1.54 Mbps of audio at 48 kHz. The receiver reorders packets, fills gaps with silence, adjusts buffering from 24 to 64 ms, and resamples for the output device. Actual latency also depends on the network and hardware.
+### Everyday controls
+
+- **Mute Mac** controls whether you hear both devices. Local playback resumes if the connection drops. Soundhop leaves your system volume alone.
+- **Stream to Windows** pauses or resumes capture and streaming. Soundhop sends the system mix, including notifications and calls.
+- **Close the Mac window** to keep streaming. Reopen Soundhop from Spotlight or Applications for Settings. There’s no Mac menu bar or Dock icon. **Quit Soundhop** stops it.
+- **Launch at login** on Mac and **Launch at sign-in** on Windows are optional. Enable each on its own device.
+
+### Tailscale or a different subnet
+
+Enter the PC’s IPv4 address in **Automatic** mode. Use its Tailscale IPv4 address when the devices are on separate networks and connected to the same tailnet. Pairing tries the address first and adds LAN discovery after about 700 ms without a reply. During playback, the local route takes priority. You can leave a Tailscale address saved while Tailscale is off.
+
+To update only the saved address, open **Pair with Windows**, change or clear the address, leave the code empty and choose **Save address**. Selecting a specific PC from the menu directs pairing only to that PC.
+
+### Updates and reinstalls
+
+Quit Soundhop on the device you’re updating and replace the app in the same location. Keys stay in macOS Keychain and Windows Credential Manager. macOS may ask for access again. After reinstalling Windows or changing PCs, pair with a fresh code. Pairing replaces the previous connection.
 
 ## Troubleshooting
 
-- **Waiting for Windows** — confirm the Windows tray app is running and the PC has a usable output. If needed, pair again. Allow UDP 48573 for Soundhop on the relevant Windows firewall profile. For Tailscale, check the destination address and tailnet access rules. Wi-Fi client isolation may prevent LAN discovery.
-- **Waiting for playback** — check macOS System Settings → Privacy & Security → Screen & System Audio Recording and Local Network. Quit and reopen Soundhop after granting access. Check the default Windows playback device and volume mixer. The app can confirm rendering even when the Windows device itself is muted.
-- **Pairing fails** — keep the PC code window open. If several PCs show a code, select the intended PC. If LAN discovery is blocked, choose Automatic and enter its IPv4 address. Generate a fresh code after five attempts.
+| Symptom | What to check |
+| --- | --- |
+| PC missing from the list | Open the Windows code window. Enable **Share this PC’s name during pairing** or use Automatic and enter the code directly. Guest Wi-Fi can block connections between devices. |
+| No PC replied | Keep the code window open. Allow inbound UDP **48573** for Soundhop on the trusted Windows network. Check the Mac’s Local Network permission and any tailnet access rules. |
+| Code expired or pairing interrupted | Choose **New code** and pair again. If either OS couldn’t save the key, check access to its credential store first. |
+| Waiting for Windows | Check the Windows tray, confirm the PC has a usable output, and verify the saved address if using Tailscale. |
+| Waiting for playback or no sound | Check **System Settings → Privacy & Security → Screen & System Audio Recording** on the Mac, then reopen the app. Check the default Windows output, volume mixer and mute state. |
 
-## Build on Apple Silicon
+## How it works
 
-Use Xcode, Rust via rustup, ImageMagick 7, and cargo-xwin with LLVM and LLD available. The first cross-build downloads Microsoft's SDK and runtime files. The build script pins the Windows SDK selection to 10.0.22621.
+Core Audio captures the Mac’s stereo output. The sender transmits encrypted PCM16 over UDP. At 48 kHz the audio payload uses about 1.54 Mbps. Windows plays through WASAPI, reorders packets, fills gaps with silence and resamples to the output device’s rate. The adaptive buffer ranges from 24 to 64 ms. Total latency also depends on the network and hardware.
 
-```sh
-rustup target add x86_64-pc-windows-msvc
-cargo install cargo-xwin --locked
-./build.sh
-```
+During digital silence, audio packets stop after a 200 ms tail. Connection probes continue and Windows releases the playback device after 1.5 seconds without audio. A lost route expires after 1.1 seconds. While disconnected, discovery backs off to one probe per destination every two seconds.
 
-The build produces a Mac app and Windows ZIP without credentials or device addresses. Rebuilds leave user settings and OS credentials alone.
+See [Security and privacy](SECURITY.md) for pairing, encryption and private reporting. For build instructions and hardware tests, see [Contributing](CONTRIBUTING.md).
 
-```sh
-cargo test --locked
-cargo fmt --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo clippy --locked --target x86_64-pc-windows-msvc -- -D warnings
-```
+## License
 
-The tests cover wrong pairing codes, expiry, retries, a lost confirmation, and encrypted UDP loopback with synthetic audio. For a hardware check, play stereo audio, switch Windows outputs, toggle local playback, then quit and reopen the receiver. Confirm local sound returns on disconnect and the stream reconnects. Repeat with separate LANs over Tailscale.
+Soundhop is available under the [MIT License](LICENSE). Release ZIPs include separate notices for third-party software.
