@@ -97,8 +97,9 @@ impl Codec {
                     return None;
                 }
                 let mut samples = Box::new([[0; 2]; FRAMES]);
-                for (out, bytes) in samples.iter_mut().flatten().zip(body[29..].chunks_exact(2)) {
-                    *out = i16::from_le_bytes([bytes[0], bytes[1]]);
+                let (pcm, _) = body[29..].as_chunks::<2>();
+                for (out, &bytes) in samples.iter_mut().flatten().zip(pcm) {
+                    *out = i16::from_le_bytes(bytes);
                 }
                 Some(Message::Audio {
                     session: token,
