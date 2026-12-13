@@ -5,12 +5,12 @@ umask 077
 export PATH="$HOME/.cargo/bin:$PATH"
 export MACOSX_DEPLOYMENT_TARGET=14.2
 
-# Keep the same pair across rebuilds. Never distribute the key with the source.
-mkdir -p .pair dist/Windows
-if [[ ! -f .pair/soundhop.key ]]; then
-    openssl rand -out .pair/soundhop.key 32
+# Do not merge legacy key-bearing resources into a clean build.
+if [[ -e dist/Soundhop.app/Contents/Resources/soundhop.key || -e dist/Windows/soundhop.key ]]; then
+    echo "Move the legacy dist folder aside before building. See the migration instructions in README.md." >&2
+    exit 1
 fi
-[[ $(wc -c < .pair/soundhop.key) -eq 32 ]] || { echo "Bad pairing key" >&2; exit 1; }
+mkdir -p .pair dist/Windows
 if [[ -n "${1:-}" ]]; then
     python3 -c 'import ipaddress,sys; print(ipaddress.IPv4Address(sys.argv[1]))' "$1" > .pair/destination.tmp
     mv .pair/destination.tmp .pair/destination
@@ -28,7 +28,7 @@ for size in 16 32 128 256 512; do
     magick assets/Soundhop.png -resize "$((2*size))x$((2*size))" "$icons/icon_${size}x${size}@2x.png"
 done
 iconutil -c icns "$icons" -o "$app/Resources/Soundhop.icns"
-cp .pair/soundhop.key .pair/destination "$app/Resources/"
+cp .pair/destination "$app/Resources/"
 swiftc -O -target arm64-apple-macos14.2 -import-objc-header mac/Bridge.h mac/*.swift \
     target/release/libsoundhop.a -o "$app/MacOS/Soundhop"
 codesign --force --sign - dist/Soundhop.app
@@ -43,6 +43,9 @@ rc=$(command -v llvm-rc || echo "$(brew --prefix llvm)/bin/llvm-rc")
 (cd target && "$rc" /no-preprocess /FO Soundhop.res Soundhop.rc)
 cargo xwin rustc --release --locked --target "$target" --bin soundhop -- -C link-arg="$PWD/target/Soundhop.res"
 cp "target/$target/release/soundhop.exe" dist/Windows/Soundhop.exe
-cp .pair/soundhop.key dist/Windows/
-(cd dist/Windows && zip -q -j ../Soundhop-Windows.zip Soundhop.exe soundhop.key)
-echo "Built dist/Soundhop.app and dist/Soundhop-Windows.zip. Keep both private."
+# zip updates archives in place, so always start a new one.
+archive=$(mktemp -d dist/.package.XXXXXX)
+zip -q -j "$archive/Soundhop-Windows.zip" dist/Windows/Soundhop.exe
+mv "$archive/Soundhop-Windows.zip" dist/
+rmdir "$archive"
+echo "Built dist/Soundhop.app and dist/Soundhop-Windows.zip without pairing keys."

@@ -15,17 +15,12 @@ use std::{
 };
 
 pub fn run() {
-    let key = std::env::current_exe()
-        .ok()
-        .and_then(|p| std::fs::read(p.with_file_name("soundhop.key")).ok())
-        .and_then(|k| k.try_into().ok());
-    let Some(key) = key else {
-        return tray::error(
-            "Keep soundhop.key next to Soundhop.exe. Extract the entire ZIP first.",
-        );
-    };
     let Ok(socket) = UdpSocket::bind(("0.0.0.0", PORT)) else {
         return tray::error("Could not open UDP port 48573. Soundhop may already be running.");
+    };
+    let key = match crate::pairing::load() {
+        Ok(key) => key,
+        Err(message) => return tray::error(message),
     };
     std::thread::spawn(move || listen(socket, key));
     tray::run();

@@ -41,13 +41,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
       ?? ""
     var addr = in_addr()
     _ = inet_pton(AF_INET, ip.trimmingCharacters(in: .whitespacesAndNewlines), &addr)
-    guard let key = try? Data(contentsOf: resources.appendingPathComponent("soundhop.key")),
-      key.count == 32,
+    let key: Data
+    do {
+      key = try Pairing.load()
+    } catch {
+      show("Pairing unavailable", String(describing: error))
+      return
+    }
+    guard
       key.withUnsafeBytes({
         sh_start($0.bindMemory(to: UInt8.self).baseAddress, UInt32(bigEndian: addr.s_addr), enabled)
       })
     else {
-      show("Couldn’t start Soundhop", "Check the pairing key and network, then reopen Soundhop.")
+      show("Couldn’t start Soundhop", "Check your network and reopen Soundhop.")
       return
     }
     available = true
@@ -223,6 +229,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
   }
 
   func applicationWillTerminate(_ notification: Notification) { capture = nil }
+}
+
+if CommandLine.arguments.dropFirst().first == "--import-pairing" {
+  do {
+    let data = FileHandle.standardInput.readData(ofLength: 33)
+    try Pairing.importKey(data)
+    print("Verified Soundhop pairing in Keychain.")
+    exit(0)
+  } catch {
+    FileHandle.standardError.write(Data("\(error)\n".utf8))
+    exit(1)
+  }
 }
 
 let app = NSApplication.shared

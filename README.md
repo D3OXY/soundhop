@@ -1,16 +1,31 @@
 # Soundhop
 
-Send system audio from an Apple Silicon Mac running macOS 14.2 or later to the default output on a Windows 10 or 11 x64 PC. The Mac background app and Windows tray app are paired when built. No account or server is required.
+Send system audio from an Apple Silicon Mac running macOS 14.2 or later to the default output on a Windows 10 or 11 x64 PC. The Mac background app and Windows tray app use a shared 32-byte pairing key stored in the macOS login Keychain and Windows Credential Manager. No account or server is required.
+
+## Updating from 0.1 or 0.2
+
+**Windows** — quit the old receiver from the tray. Extract only `Soundhop.exe` into its existing folder. Leave the original `soundhop.key` beside it for the first launch. Soundhop stores the key in Windows Credential Manager under `Soundhop/Pairing/v1` for the current user on this PC. It reads the saved key back and checks it before removing the file. Conflicting keys are preserved and reported. If the folder is read-only, follow the cleanup message before reopening the app.
+
+**Mac** — keep the original key available until the import succeeds. If your legacy build still occupies `dist`, move that directory outside the checkout first. Build the new app. Import the key using the new executable, then replace the old app.
+
+```sh
+./build.sh
+dist/Soundhop.app/Contents/MacOS/Soundhop --import-pairing < .pair/soundhop.key
+```
+
+The old app also has a copy at `Soundhop.app/Contents/Resources/soundhop.key`. The importer reads binary input, stores it in the login Keychain as `dev.d3oxy.Soundhop` / `pairing-v1`, and checks the saved bytes. Running it again with the same key is safe. A different key never replaces an existing credential. Once both devices reconnect, remove old key files, old app bundles and ZIPs from both machines and any transfer locations. Do not delete the receiver's original key before its first successful import.
 
 ## First run
 
-1. Transfer `dist/Soundhop-Windows.zip` privately to the PC. Extract both files into a permanent folder. Run `Soundhop.exe` with `soundhop.key` beside it. Allow incoming UDP on the trusted network you use. Click the teal waveform in the notification area to enable **Launch at sign-in**.
+Neither build includes a key. For a new pair, create one 32-byte random key in a private temporary directory with `umask 077` and `openssl rand -out soundhop.key 32`. Use it as the input file to the Mac import command above. Transfer the same file privately to Windows for its one-time import, then remove the temporary copy. Keep the key separate from shared application packages.
+
+1. Extract `dist/Soundhop-Windows.zip` into a permanent folder on the PC and run the receiver as described above. Allow incoming UDP on the trusted network you use. Click the teal waveform in the notification area to enable **Launch at sign-in**.
 2. Put `dist/Soundhop.app` in your user Applications folder and open it. Allow local network access and system audio recording when prompted. Recording permission is requested when the paired receiver is found. Turn on **Launch at login** in Settings if desired.
 3. Play audio on the Mac. Once the receiver renders the stream, the Settings window shows the active network path and local playback state. Turn off **Mute Mac** for simultaneous playback. Turn off **Stream to Windows** to stop capture and network discovery.
 
 Close the Mac window to keep streaming in the background. Reopen Soundhop from Spotlight or Applications to show Settings on the active display. **Quit Soundhop** stops the app. There is no Mac menu bar or Dock icon.
 
-Launch at login is opt-in on each machine. Keep both builds private. Each contains the same secret, and anyone who has it can impersonate either endpoint. The Mac build is ad hoc signed. The Windows executable is unsigned.
+Launch at login is opt-in on each machine. Anyone with a copy of the pairing key can impersonate either endpoint. The Mac build is ad hoc signed and Keychain may request access again after an update. The Windows executable is unsigned.
 
 ## Connection and recovery
 
@@ -22,9 +37,9 @@ Core Audio captures the global stereo mix. Soundhop uses the tap's mute behavior
 
 ## Troubleshooting
 
-- **Waiting for Windows** — confirm that both builds are from the same pair, the Windows tray app is running, and the PC has a usable output. Allow UDP 48573 for Soundhop on the relevant Windows firewall profile. For Tailscale, check the destination address and tailnet access rules. Wi-Fi client isolation may prevent LAN discovery.
+- **Waiting for Windows** — confirm that both devices have imported the same key, the Windows tray app is running, and the PC has a usable output. Allow UDP 48573 for Soundhop on the relevant Windows firewall profile. For Tailscale, check the destination address and tailnet access rules. Wi-Fi client isolation may prevent LAN discovery.
 - **Waiting for playback** — check macOS System Settings → Privacy & Security → Screen & System Audio Recording and Local Network. Quit and reopen Soundhop after granting access. Check the default Windows playback device and volume mixer. The app can confirm rendering even when the Windows device itself is muted.
-- **Changing PCs or losing a key** — move the local `.pair` directory aside, then build and replace both apps. Keep the new key off GitHub. Previously distributed builds still trust the old key.
+- **Changing PCs or losing a key** — to intentionally replace the pairing, stop both apps, remove only the Soundhop entries in Keychain Access and Credential Manager, and provision a fresh pair. Rebuilding alone never rotates the key.
 
 ## Build on Apple Silicon
 
@@ -36,7 +51,7 @@ cargo install cargo-xwin --locked
 ./build.sh
 ```
 
-For Tailscale fallback pass the Windows IPv4 address as the first argument to the build script. It is remembered locally in `.pair/destination`. Empty that file before rebuilding for LAN only. Subsequent builds reuse `.pair/soundhop.key`.
+For Tailscale fallback pass the Windows IPv4 address as the first argument to the build script. It is remembered locally in `.pair/destination`. Empty that file before rebuilding for LAN only. Rebuilds leave the OS credentials alone.
 
 ```sh
 cargo test --locked
