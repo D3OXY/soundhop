@@ -2,6 +2,9 @@ use chacha20poly1305::{KeyInit, XChaCha20Poly1305, aead::AeadInPlace};
 
 pub const PORT: u16 = 48573;
 pub const FRAMES: usize = 240;
+// Two seconds of encrypted microphone history at 48 kHz, with a hard packet cap.
+pub const MIC_HISTORY: usize = 512;
+pub const MIC_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
 pub type Token = [u8; 16];
 pub type Mono = [i16; FRAMES];
 pub type Stereo = [i16; 2];
@@ -21,6 +24,11 @@ pub enum Message {
         playing: bool,
     },
     MicRequest(Token),
+    MicRepair {
+        session: Token,
+        first: u64,
+        missing: u16,
+    },
     MicChallenge {
         session: Token,
         challenge: Token,
@@ -66,6 +74,16 @@ impl Codec {
                 body.extend(probe);
                 body.extend(session);
                 body.push(*playing as u8);
+            }
+            Message::MicRepair {
+                session,
+                first,
+                missing,
+            } => {
+                body.push(8);
+                body.extend(session);
+                body.extend(first.to_le_bytes());
+                body.extend(missing.to_le_bytes());
             }
             Message::MicRequest(session) => {
                 body.push(4);
@@ -136,6 +154,11 @@ impl Codec {
                 probe: token,
                 session: body[17..33].try_into().ok()?,
                 playing: body[33] == 1,
+            }),
+            (8, 27) => Some(Message::MicRepair {
+                session: token,
+                first: u64::from_le_bytes(body[17..25].try_into().ok()?),
+                missing: u16::from_le_bytes(body[25..27].try_into().ok()?),
             }),
             (4, 17) => Some(Message::MicRequest(token)),
             (5, 33) => Some(Message::MicChallenge {

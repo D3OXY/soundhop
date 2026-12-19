@@ -2,7 +2,10 @@ use cpal::{
     Device, DeviceId, FromSample, SampleFormat, SizedSample, Stream, StreamConfig,
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
-use soundhop::{FRAMES, receiver::MicLease};
+use soundhop::{
+    FRAMES,
+    receiver::{MicCommand, MicLease},
+};
 use std::{
     net::UdpSocket,
     sync::{Condvar, Mutex},
@@ -33,16 +36,18 @@ pub fn allow(value: bool) {
     READY.notify_one();
 }
 
-pub fn renew(lease: MicLease) {
+pub fn handle(command: MicCommand, socket: &UdpSocket) {
     let mut state = STATE.lock().unwrap();
     if state.allowed {
-        state.lease = Some(lease);
+        command.apply(&mut state.lease, socket, Instant::now());
         READY.notify_one();
     }
 }
 
 pub fn select(id: Option<DeviceId>) {
-    STATE.lock().unwrap().selected = id;
+    let mut state = STATE.lock().unwrap();
+    state.selected = id;
+    state.lease = None;
     READY.notify_one();
 }
 
@@ -153,19 +158,20 @@ pub fn run(socket: UdpSocket) {
         let mut last = check;
         loop {
             let packet = rx.recv_timeout(Duration::from_millis(40));
+            let mut state = STATE.lock().unwrap();
             let now = Instant::now();
-            let state = STATE.lock().unwrap();
-            let Some(lease) = state.lease.as_ref().filter(|l| l.active(now)) else {
-                break;
-            };
             if state.selected != selected {
                 break;
             }
+            let Some(lease) = state.lease.as_mut().filter(|l| l.active(now)) else {
+                state.lease = None;
+                break;
+            };
             if let Ok(block) = packet {
                 last = now;
                 if now.duration_since(block.captured) < Duration::from_millis(80) {
                     seq += 1;
-                    lease.send(&socket, seq, rate, block.samples);
+                    lease.send(&socket, seq, rate, block.samples, now);
                 }
             } else if packet.is_err_and(|e| e.is_disconnected())
                 || now.duration_since(last) > Duration::from_secs(1)

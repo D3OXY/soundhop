@@ -14,3 +14,5 @@ void sh_submit(const float *left, const float *right, size_t frames, uint32_t ra
 void sh_mic(bool request);
 bool sh_mic_receiving(void);
 void sh_mic_render(float *output, size_t frames);
+typedef struct { uint32_t repairs, skipped, underruns, maxGapMs; } MicStats;
+MicStats sh_mic_take_stats(void);

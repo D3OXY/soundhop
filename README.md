@@ -60,6 +60,8 @@ Download both ZIPs from the [GitHub release](https://github.com/D3OXY/soundhop/r
 
 The microphone works with **Stream to Windows** on or off. Use headphones to avoid acoustic echo. Soundhop sends the first input channel as encrypted mono audio and exposes a 48 kHz microphone on the Mac. If the selected PC input disappears, Soundhop waits for it instead of switching to another microphone. For access errors, check that Windows allows desktop apps to access the microphone.
 
+Use matching builds on both devices for dropout recovery. The Mac starts with a 50 ms mic buffer and asks Windows to resend missing packets. After a network stall, you may hear a pause followed by slightly faster speech while it catches up. If Windows stops capturing or the recording ends before recovery, some words can still be lost.
+
 To uninstall, turn off **Use Windows microphone**, move only `/Library/Audio/Plug-Ins/HAL/SoundhopMicrophone.driver` to the Trash in Finder and restart the Mac.
 
 ### Tailscale or a different subnet

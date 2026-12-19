@@ -51,10 +51,10 @@ fn receive(
         }
         Ok((len, addr)) => {
             if let Some(rx) = receiver
-                && let Some(lease) =
+                && let Some(command) =
                     rx.receive(socket, addr, &mut buf[..len], now, microphone::allowed())
             {
-                microphone::renew(lease);
+                microphone::handle(command, socket);
             }
         }
         Err(e)

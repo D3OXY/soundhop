@@ -1,8 +1,9 @@
 use crate::{
-    playback::{Packet, Player, Sequence},
+    playback::{Packet, Player},
     wire::*,
 };
 use std::{
+    collections::VecDeque,
     net::{SocketAddr, UdpSocket},
     sync::{
         Arc,
@@ -11,11 +12,105 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Default)]
+struct Sequence {
+    last: Option<Instant>,
+    highest: u64,
+    seen: u64,
+}
+
+impl Sequence {
+    // Track the last 64 sequence numbers so a reordered packet only enters
+    // the playback queue once, even if it arrived over both network paths.
+    fn accept(&mut self, seq: u64, now: Instant) -> bool {
+        if seq == 0 || seq == u64::MAX {
+            return false;
+        }
+        if seq > self.highest {
+            let advance = (seq - self.highest).min(64) as u32;
+            self.seen = self.seen.checked_shl(advance).unwrap_or(0);
+            self.highest = seq;
+            self.last = Some(now);
+        }
+        let age = self.highest - seq;
+        if age >= 64 || self.seen & (1 << age) != 0 {
+            return false;
+        }
+        self.seen |= 1 << age;
+        true
+    }
+}
+
 struct Challenge {
     session: Token,
     nonce: Token,
     addr: SocketAddr,
     issued: Instant,
+}
+
+pub enum MicCommand {
+    Renew(MicLease),
+    Repair {
+        session: Token,
+        addr: SocketAddr,
+        first: u64,
+        missing: u16,
+    },
+}
+
+impl MicCommand {
+    // Called under the Windows permission lock. Repair can neither open the
+    // device nor extend a lease, and replies only go to its verified peer.
+    pub fn apply(self, current: &mut Option<MicLease>, socket: &UdpSocket, now: Instant) {
+        match self {
+            Self::Renew(mut next) => {
+                if let Some(prior) = current.take()
+                    && prior.session == next.session
+                    && prior.addr == next.addr
+                    && prior.active(now)
+                {
+                    next.history = prior.history;
+                    next.last_repair = prior.last_repair;
+                }
+                *current = Some(next);
+            }
+            Self::Repair {
+                session,
+                addr,
+                first,
+                missing,
+            } => {
+                let Some(lease) = current.as_mut() else {
+                    return;
+                };
+                if !lease.active(now)
+                    || lease.addr != addr
+                    || lease.session != session
+                    || lease
+                        .last_repair
+                        .is_some_and(|t| now.duration_since(t) < Duration::from_millis(8))
+                {
+                    return;
+                }
+                lease.last_repair = Some(now);
+                for sent in &lease.history {
+                    let bit = sent.seq.wrapping_sub(first);
+                    if bit < 16
+                        && missing & (1 << bit) != 0
+                        && now.duration_since(sent.at) <= MIC_WINDOW
+                    {
+                        let _ = socket.send_to(&sent.packet, lease.addr);
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct Sent {
+    seq: u64,
+    at: Instant,
+    packet: Vec<u8>,
 }
 
 // A fresh round trip to the paired Mac is required for each short renewal.
@@ -24,6 +119,8 @@ pub struct MicLease {
     session: Token,
     addr: SocketAddr,
     expires: Instant,
+    history: VecDeque<Sent>,
+    last_repair: Option<Instant>,
     codec: Arc<Codec>,
 }
 
@@ -32,15 +129,29 @@ impl MicLease {
         now < self.expires
     }
 
-    pub fn send(&self, socket: &UdpSocket, seq: u64, rate: u32, samples: Mono) {
-        if self.active(Instant::now()) {
+    pub fn send(&mut self, socket: &UdpSocket, seq: u64, rate: u32, samples: Mono, now: Instant) {
+        if self.active(now) {
             let packet = Message::MicAudio {
                 session: self.session,
                 seq,
                 rate,
                 samples: Box::new(samples),
             };
-            let _ = socket.send_to(&self.codec.seal(&packet), self.addr);
+            let packet = self.codec.seal(&packet);
+            let _ = socket.send_to(&packet, self.addr);
+            while self.history.len() >= MIC_HISTORY
+                || self
+                    .history
+                    .front()
+                    .is_some_and(|s| now.duration_since(s.at) > MIC_WINDOW)
+            {
+                self.history.pop_front();
+            }
+            self.history.push_back(Sent {
+                seq,
+                at: now,
+                packet,
+            });
         }
     }
 }
@@ -105,7 +216,7 @@ impl Receiver {
         data: &mut [u8],
         now: Instant,
         allow_mic: bool,
-    ) -> Option<MicLease> {
+    ) -> Option<MicCommand> {
         match self.codec.open(data) {
             Some(Message::Probe(probe)) => {
                 let msg = Message::Ready {
@@ -115,14 +226,40 @@ impl Receiver {
                 };
                 let _ = socket.send_to(&self.codec.seal(&msg), addr);
             }
-            Some(Message::MicRequest(session)) if allow_mic => {
-                let nonce = random();
-                self.challenge = Some(Challenge {
+            Some(Message::MicRepair {
+                session,
+                first,
+                missing,
+            }) if allow_mic => {
+                return Some(MicCommand::Repair {
                     session,
-                    nonce,
                     addr,
-                    issued: now,
+                    first,
+                    missing,
                 });
+            }
+            Some(Message::MicRequest(session)) if allow_mic => {
+                // A retry may overtake the previous response on a slow link.
+                // Keep that challenge usable until confirmed or near expiry.
+                let nonce = match self.challenge.as_ref() {
+                    Some(p)
+                        if p.session == session
+                            && p.addr == addr
+                            && now.duration_since(p.issued) < Duration::from_millis(400) =>
+                    {
+                        p.nonce
+                    }
+                    _ => {
+                        let nonce = random();
+                        self.challenge = Some(Challenge {
+                            session,
+                            nonce,
+                            addr,
+                            issued: now,
+                        });
+                        nonce
+                    }
+                };
                 let reply = Message::MicChallenge {
                     session,
                     challenge: nonce,
@@ -137,12 +274,14 @@ impl Receiver {
                     && now.duration_since(pending.issued) < Duration::from_millis(600)
                 {
                     self.challenge = None;
-                    return Some(MicLease {
+                    return Some(MicCommand::Renew(MicLease {
+                        history: VecDeque::new(),
+                        last_repair: None,
                         session,
                         addr,
                         expires: now + Duration::from_millis(1100),
                         codec: self.codec.clone(),
-                    });
+                    }));
                 }
             }
             Some(Message::Audio {
@@ -188,12 +327,49 @@ mod tests {
                 .is_none()
         );
         assert!(rx.receive(&pc, addr, &mut confirm(), now, false).is_none());
-        let lease = rx.receive(&pc, addr, &mut confirm(), now, true).unwrap();
+        let Some(MicCommand::Renew(lease)) = rx.receive(&pc, addr, &mut confirm(), now, true)
+        else {
+            panic!("missing lease")
+        };
         assert!(lease.active(now));
         assert!(!lease.active(now + Duration::from_secs(2)));
         assert!(rx.receive(&pc, addr, &mut confirm(), now, true).is_none());
         rx.receive(&pc, addr, &mut request(), now, true);
         assert!(rx.receive(&pc, addr, &mut confirm(), now, true).is_none());
+    }
+
+    #[test]
+    fn repairs_are_scoped_to_the_live_lease_and_cannot_extend_it() {
+        let pc = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        let mac = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        let addr = mac.local_addr().unwrap();
+        let session = random();
+        let now = Instant::now();
+        let expires = now + Duration::from_secs(1);
+        let mut lease = Some(MicLease {
+            addr,
+            session,
+            expires,
+            codec: Arc::new(Codec::new(&random())),
+            history: VecDeque::new(),
+            last_repair: None,
+        });
+        let repair = |session, addr| MicCommand::Repair {
+            session,
+            addr,
+            first: 1,
+            missing: 1,
+        };
+        repair(random(), addr).apply(&mut lease, &pc, now);
+        repair(session, pc.local_addr().unwrap()).apply(&mut lease, &pc, now);
+        repair(session, addr).apply(&mut lease, &pc, expires);
+        assert!(lease.as_ref().unwrap().last_repair.is_none());
+        repair(session, addr).apply(&mut lease, &pc, now);
+        assert_eq!(lease.as_ref().unwrap().last_repair, Some(now));
+        assert_eq!(lease.as_ref().unwrap().expires, expires);
+        lease = None;
+        repair(session, addr).apply(&mut lease, &pc, now);
+        assert!(lease.is_none());
     }
 
     #[test]

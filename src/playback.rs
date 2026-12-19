@@ -1,38 +1,9 @@
-use crate::wire::{FRAMES, Samples, Token};
+use crate::wire::{FRAMES, MIC_HISTORY, Samples, Token};
 use crossbeam_channel::Receiver;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-
-#[derive(Default)]
-pub(crate) struct Sequence {
-    pub last: Option<std::time::Instant>,
-    highest: u64,
-    seen: u64,
-}
-
-impl Sequence {
-    // Track the last 64 sequence numbers so a reordered packet only enters
-    // the playback queue once, even if it arrived over both network paths.
-    pub(crate) fn accept(&mut self, seq: u64, now: std::time::Instant) -> bool {
-        if seq == 0 || seq == u64::MAX {
-            return false;
-        }
-        if seq > self.highest {
-            let advance = (seq - self.highest).min(64) as u32;
-            self.seen = self.seen.checked_shl(advance).unwrap_or(0);
-            self.highest = seq;
-            self.last = Some(now);
-        }
-        let age = self.highest - seq;
-        if age >= 64 || self.seen & (1 << age) != 0 {
-            return false;
-        }
-        self.seen |= 1 << age;
-        true
-    }
-}
 
 pub(crate) struct Packet {
     pub session: Token,
@@ -41,11 +12,13 @@ pub(crate) struct Packet {
     pub samples: Box<Samples>,
 }
 
-const SLOTS: usize = 128;
+const STEREO_TARGET: u32 = 24;
+const MIC_TARGET: u32 = 50;
 pub struct Player {
     input: Receiver<Packet>,
     rendered: Arc<AtomicBool>,
-    slots: [Option<Packet>; SLOTS],
+    slots: Vec<Option<Packet>>,
+    microphone: bool,
     session: Token,
     rate: u32,
     next: u64,
@@ -57,18 +30,34 @@ pub struct Player {
 }
 
 impl Player {
+    #[cfg(any(windows, test))]
     pub(crate) fn new(input: Receiver<Packet>, rendered: Arc<AtomicBool>) -> Self {
+        Self::with_mode(input, rendered, false)
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn microphone(input: Receiver<Packet>) -> Self {
+        Self::with_mode(input, Arc::default(), true)
+    }
+
+    fn with_mode(input: Receiver<Packet>, rendered: Arc<AtomicBool>, microphone: bool) -> Self {
+        let capacity = if microphone { MIC_HISTORY * 2 } else { 128 };
         Self {
             input,
             rendered,
-            slots: std::array::from_fn(|_| None),
+            slots: std::iter::repeat_with(|| None).take(capacity).collect(),
+            microphone,
             session: [0; 16],
             rate: 0,
             next: 0,
             newest: 0,
             offset: 0.,
             running: false,
-            target_ms: 24,
+            target_ms: if microphone {
+                MIC_TARGET
+            } else {
+                STEREO_TARGET
+            },
             stable: 0,
         }
     }
@@ -77,7 +66,7 @@ impl Player {
         let seq = p.seq;
         if self.session != p.session
             || self.rate != p.rate
-            || seq.saturating_sub(self.next) >= SLOTS as u64
+            || seq.saturating_sub(self.next) >= self.slots.len() as u64
         {
             self.slots.fill_with(|| None);
             self.session = p.session;
@@ -91,7 +80,8 @@ impl Player {
             return;
         }
         self.newest = self.newest.max(seq);
-        self.slots[seq as usize % SLOTS] = Some(p);
+        let slot = seq as usize % self.slots.len();
+        self.slots[slot] = Some(p);
     }
 
     fn target(&self) -> u64 {
@@ -116,31 +106,43 @@ impl Player {
         if self.rate == 0 || (!self.running && depth < target) {
             return;
         }
-        if depth > target * 2 + 4 {
+        if !self.microphone && depth > target * 2 + 4 {
             self.next = self.newest + 1 - target;
             self.offset = 0.;
             depth = target;
         }
         self.running = true;
         let error = (depth as f64 - target as f64 - 1.).clamp(-5., 5.);
-        let step = self.rate as f64 / hz as f64 * (1. + error * 0.00025);
+        // A repaired burst may be far behind real time. Preserve the words,
+        // catching up gradually instead of jumping over the recovered packets.
+        let catch_up = if self.microphone {
+            let extra = depth.saturating_sub(target + 4) as f64 * FRAMES as f64 / self.rate as f64;
+            (extra * 0.5).min(0.10)
+        } else {
+            0.
+        };
+        let step = self.rate as f64 / hz as f64 * (1. + error * 0.00025 + catch_up);
         let mut played = false;
         for frame in out.chunks_exact_mut(channels) {
             if self.next > self.newest {
+                #[cfg(any(target_os = "macos", test))]
+                if self.microphone {
+                    crate::mic_input::UNDERRUNS.fetch_add(1, Ordering::Relaxed);
+                }
                 self.running = false;
                 self.offset = 0.;
                 self.target_ms = (self.target_ms + 6).min(64);
                 self.stable = 0;
                 break;
             }
-            let index = self.next as usize % SLOTS;
+            let index = self.next as usize % self.slots.len();
             if let Some(packet) = self.slots[index].as_ref().filter(|p| p.seq == self.next) {
                 let i = self.offset as usize;
                 let a = packet.samples[i];
                 let b = if i + 1 < FRAMES {
                     packet.samples[i + 1]
                 } else {
-                    self.slots[(index + 1) % SLOTS]
+                    self.slots[(index + 1) % self.slots.len()]
                         .as_ref()
                         .filter(|p| p.seq == self.next + 1)
                         .map_or(a, |p| p.samples[0])
@@ -166,7 +168,12 @@ impl Player {
             self.rendered.store(true, Ordering::Relaxed);
             self.stable += (out.len() / channels) as u32;
             if self.stable > hz * 15 {
-                self.target_ms = self.target_ms.saturating_sub(2).max(24);
+                let floor = if self.microphone {
+                    MIC_TARGET
+                } else {
+                    STEREO_TARGET
+                };
+                self.target_ms = self.target_ms.saturating_sub(2).max(floor);
                 self.stable = 0;
             }
         }

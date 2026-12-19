@@ -164,16 +164,17 @@ fn stream(
             }
         }
         let route = link.current(now);
-        let peer = route.filter(|_| want_mic).map(|r| r.addr);
+        let peer = route
+            .filter(|_| want_mic)
+            .map(|r| r.addr)
+            .or_else(|| mic.as_ref().filter(|m| m.recent(now)).map(|m| m.addr));
         let changed = mic.as_ref().map(|m| m.addr) != peer;
         if changed {
             drop(mic.take());
             mic = peer.map(mic_input::Input::new);
         }
-        if (changed || probing)
-            && let Some(input) = &mut mic
-        {
-            input.renew(&socket, &codec, now);
+        if let Some(input) = &mut mic {
+            input.poll(&socket, &codec, now);
         }
         // Bits: reachable, Windows rendered audio recently, saved address.
         let status = route.map_or(0, |r| {
@@ -373,7 +374,7 @@ unsafe extern "C" fn sh_submit(left: *const f32, right: *const f32, count: usize
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     #[test]
     fn silence_has_a_tail_and_resumes_on_first_quantizable_sample() {
@@ -414,11 +415,11 @@ mod tests {
         assert!(link.current(t + LEASE + PING).is_none());
     }
 
-    // Both loopback tests exercise the process-wide Swift bridge.
-    static BRIDGE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // Loopback tests share the process-wide Swift bridge.
+    pub(crate) static BRIDGE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
-    fn microphone_works_without_system_audio_and_silences_on_stop() {
+    fn microphone_survives_missing_playback_probes_and_silences_on_stop() {
         let _guard = BRIDGE.lock().unwrap();
         let key = random();
         let (mut receiver, _) = crate::receiver::Receiver::new(&key);
@@ -436,18 +437,23 @@ mod tests {
         let mut out = [0.; FRAMES];
         let start = Instant::now();
         let mut seq = 0;
+        let mut survived = false;
+        let codec = Codec::new(&key);
         while start.elapsed() < Duration::from_secs(3) {
             if let Ok((n, addr)) = pc.recv_from(&mut data)
-                && let Some(lease) =
+                && !(seq > 0
+                    && matches!(codec.open(&mut data[..n].to_vec()), Some(Message::Probe(_))))
+                && let Some(crate::receiver::MicCommand::Renew(mut lease)) =
                     receiver.receive(&pc, addr, &mut data[..n], Instant::now(), true)
             {
-                for _ in 0..8 {
+                for _ in 0..14 {
                     seq += 1;
-                    lease.send(&pc, seq, 44100, [8192; FRAMES]);
+                    lease.send(&pc, seq, 44100, [8192; FRAMES], Instant::now());
                 }
             }
             unsafe { mic_input::sh_mic_render(out.as_mut_ptr(), out.len()) };
-            if out[0] != 0. {
+            if out[0] != 0. && sh_status() == 0 && start.elapsed() > LEASE {
+                survived = true;
                 break;
             }
         }
@@ -457,6 +463,7 @@ mod tests {
         drop(tx);
         thread.join().unwrap();
         sh_enable(true);
+        assert!(survived);
         assert!(!receiver.has_audio());
         assert!(rendered.iter().all(|v| *v == 0.25));
         assert!(out.iter().all(|v| *v == 0.));
@@ -488,10 +495,12 @@ mod tests {
             if let Ok((n, addr)) = socket.recv_from(&mut buf) {
                 let now = Instant::now();
                 receiver.tick(now);
-                if let Some(lease) = receiver.receive(&socket, addr, &mut buf[..n], now, true) {
-                    for _ in 0..8 {
+                if let Some(crate::receiver::MicCommand::Renew(mut lease)) =
+                    receiver.receive(&socket, addr, &mut buf[..n], now, true)
+                {
+                    for _ in 0..14 {
                         seq += 1;
-                        lease.send(&socket, seq, 48000, [-4096; FRAMES]);
+                        lease.send(&socket, seq, 48000, [-4096; FRAMES], now);
                     }
                 }
             }

@@ -1,5 +1,6 @@
 import CoreAudio
 import Foundation
+import OSLog
 
 // The driver exposes an input for other apps and a hidden mono output for us.
 // Never change the user's default input or route speech to the main speakers.
@@ -49,6 +50,13 @@ final class Microphone {
     if let proc {
       AudioDeviceStop(device, proc)
       AudioDeviceDestroyIOProcID(device, proc)
+    }
+    let stats = sh_mic_take_stats()
+    if stats.repairs > 0 || stats.underruns > 0 || stats.skipped > 0 {
+      let log = Logger(subsystem: "dev.d3oxy.Soundhop", category: "Microphone")
+      log.notice(
+        "Mic stream — max arrival gap \(stats.maxGapMs) ms, repair requests \(stats.repairs), skipped packets \(stats.skipped), underruns \(stats.underruns)"
+      )
     }
   }
 }
