@@ -42,6 +42,12 @@ struct SettingsView: View {
           .opacity(app.enabled ? 1 : 0.45)
           separator
           setting(
+            "mic", "Use Windows microphone", app.micDetail,
+            Binding(get: { app.useMic }, set: app.setUseMic)
+          )
+          .disabled(!app.available)
+          separator
+          setting(
             "power", "Launch at login", "Start quietly in the background.",
             Binding(get: { app.login }, set: app.setLogin))
         }
@@ -230,7 +236,7 @@ private struct PairingView: View {
         .opacity(canSubmit ? 1 : 0.75)
       }
     }
-    .padding(.horizontal, 30).frame(height: 374)
+    .padding(.horizontal, 30).frame(height: 438)
     .disabled(app.pairing)
     .onAppear { focused = true }
     .task(id: scanning) {

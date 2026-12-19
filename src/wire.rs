@@ -3,6 +3,7 @@ use chacha20poly1305::{KeyInit, XChaCha20Poly1305, aead::AeadInPlace};
 pub const PORT: u16 = 48573;
 pub const FRAMES: usize = 240;
 pub type Token = [u8; 16];
+pub type Mono = [i16; FRAMES];
 pub type Stereo = [i16; 2];
 pub type Samples = [Stereo; FRAMES];
 
@@ -18,6 +19,21 @@ pub enum Message {
         probe: Token,
         session: Token,
         playing: bool,
+    },
+    MicRequest(Token),
+    MicChallenge {
+        session: Token,
+        challenge: Token,
+    },
+    MicConfirm {
+        session: Token,
+        challenge: Token,
+    },
+    MicAudio {
+        session: Token,
+        seq: u64,
+        rate: u32,
+        samples: Box<Mono>,
     },
     Audio {
         session: Token,
@@ -50,6 +66,34 @@ impl Codec {
                 body.extend(probe);
                 body.extend(session);
                 body.push(*playing as u8);
+            }
+            Message::MicRequest(session) => {
+                body.push(4);
+                body.extend(session);
+            }
+            Message::MicChallenge { session, challenge }
+            | Message::MicConfirm { session, challenge } => {
+                body.push(if matches!(message, Message::MicChallenge { .. }) {
+                    5
+                } else {
+                    6
+                });
+                body.extend(session);
+                body.extend(challenge);
+            }
+            Message::MicAudio {
+                session,
+                seq,
+                rate,
+                samples,
+            } => {
+                body.push(7);
+                body.extend(session);
+                body.extend(seq.to_le_bytes());
+                body.extend(rate.to_le_bytes());
+                for value in samples.iter() {
+                    body.extend(value.to_le_bytes());
+                }
             }
             Message::Audio {
                 session,
@@ -84,6 +128,8 @@ impl Codec {
             .decrypt_in_place_detached((&*nonce).into(), b"Soundhop/1", body, (&*tag).into())
             .ok()?;
         let token = body[1..17].try_into().ok()?;
+        const STEREO_BYTES: usize = 29 + size_of::<Samples>();
+        const MONO_BYTES: usize = 29 + size_of::<Mono>();
         match (body[0], body.len()) {
             (1, 17) => Some(Message::Probe(token)),
             (2, 34) => Some(Message::Ready {
@@ -91,19 +137,41 @@ impl Codec {
                 session: body[17..33].try_into().ok()?,
                 playing: body[33] == 1,
             }),
-            (3, n) if n == 29 + FRAMES * 4 => {
+            (4, 17) => Some(Message::MicRequest(token)),
+            (5, 33) => Some(Message::MicChallenge {
+                session: token,
+                challenge: body[17..33].try_into().ok()?,
+            }),
+            (6, 33) => Some(Message::MicConfirm {
+                session: token,
+                challenge: body[17..33].try_into().ok()?,
+            }),
+            (3, STEREO_BYTES) | (7, MONO_BYTES) => {
                 let rate = u32::from_le_bytes(body[25..29].try_into().ok()?);
                 if !(8000..=384000).contains(&rate) {
                     return None;
                 }
-                let mut samples = Box::new([[0; 2]; FRAMES]);
+                let seq = u64::from_le_bytes(body[17..25].try_into().ok()?);
                 let (pcm, _) = body[29..].as_chunks::<2>();
+                if body[0] == 7 {
+                    let mut samples = Box::new([0; FRAMES]);
+                    for (out, &bytes) in samples.iter_mut().zip(pcm) {
+                        *out = i16::from_le_bytes(bytes);
+                    }
+                    return Some(Message::MicAudio {
+                        session: token,
+                        seq,
+                        rate,
+                        samples,
+                    });
+                }
+                let mut samples = Box::new([[0; 2]; FRAMES]);
                 for (out, &bytes) in samples.iter_mut().flatten().zip(pcm) {
                     *out = i16::from_le_bytes(bytes);
                 }
                 Some(Message::Audio {
                     session: token,
-                    seq: u64::from_le_bytes(body[17..25].try_into().ok()?),
+                    seq,
                     rate,
                     samples,
                 })

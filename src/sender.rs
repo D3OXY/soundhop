@@ -1,4 +1,4 @@
-use crate::wire::*;
+use crate::{mic_input, wire::*};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
 use std::{
     net::{Ipv4Addr, SocketAddr, UdpSocket},
@@ -114,13 +114,18 @@ fn stream(
     input: Receiver<Block>,
 ) {
     let mut link = Link::default();
+    let mut mic: Option<mic_input::Input> = None;
     let mut next_ping = Instant::now();
     let mut discovery_interval = PING;
     let mut packet = [0u8; 1200];
     let mut samples = [[0; 2]; FRAMES];
     let (mut pos, mut seq, mut rate) = (0, 0, 0);
     loop {
-        if !ENABLED.load(Ordering::Acquire) {
+        let want_mic = mic_input::requested();
+        if !want_mic {
+            mic = None;
+        }
+        if !ENABLED.load(Ordering::Acquire) && !want_mic {
             link = Link::default();
             STATUS.store(0, Ordering::Relaxed);
             pos = 0;
@@ -148,13 +153,28 @@ fn stream(
             if addr.port() == discovery.port()
                 && let Some(msg) = codec.open(&mut packet[..n])
             {
-                link.accept(msg, addr, tail, now);
+                if matches!(msg, Message::Ready { .. }) {
+                    link.accept(msg, addr, tail, now);
+                } else if let Some(input) = mic.as_mut().filter(|m| m.addr == addr) {
+                    input.receive(msg, &socket, &codec, now);
+                }
                 if link.current(now).is_some() {
                     next_ping = next_ping.min(now + PING);
                 }
             }
         }
         let route = link.current(now);
+        let peer = route.filter(|_| want_mic).map(|r| r.addr);
+        let changed = mic.as_ref().map(|m| m.addr) != peer;
+        if changed {
+            drop(mic.take());
+            mic = peer.map(mic_input::Input::new);
+        }
+        if (changed || probing)
+            && let Some(input) = &mut mic
+        {
+            input.renew(&socket, &codec, now);
+        }
         // Bits: reachable, Windows rendered audio recently, saved address.
         let status = route.map_or(0, |r| {
             1 | ((r.playing as u8) << 1) | ((link_is_tail(r.addr, tail) as u8) << 2)
@@ -164,9 +184,11 @@ fn stream(
             SILENT_FRAMES.store(0, Ordering::Relaxed);
         }
         STATUS.store(status, Ordering::Relaxed);
-        // Audio delivery wakes the worker immediately. With no samples only
-        // the next probe or an expected reply needs to wake it.
-        let wait = if probing {
+        // A mic packet arrives about every 5 ms at 48 kHz. Keep draining the
+        // socket during Mac silence, when capture no longer wakes this worker.
+        let wait = if mic.is_some() {
+            4
+        } else if probing {
             50
         } else if route.is_some() {
             150
@@ -191,7 +213,8 @@ fn stream(
             pos = 0;
             continue;
         };
-        if block.captured.elapsed() > Duration::from_millis(80) {
+        if !ENABLED.load(Ordering::Acquire) || block.captured.elapsed() > Duration::from_millis(80)
+        {
             pos = 0;
             continue;
         }
@@ -264,6 +287,10 @@ extern "C" fn sh_enable(enabled: bool) {
     ENABLED.store(enabled, Ordering::Release);
     STATUS.store(0, Ordering::Relaxed);
     SILENT_FRAMES.store(0, Ordering::Relaxed);
+    wake();
+}
+
+pub(super) fn wake() {
     if let Some(worker) = WORKER.read().unwrap().as_ref() {
         // An empty block wakes the worker, including when parked on pause.
         let _ = worker.input.try_send(Block {
@@ -387,8 +414,57 @@ mod tests {
         assert!(link.current(t + LEASE + PING).is_none());
     }
 
+    // Both loopback tests exercise the process-wide Swift bridge.
+    static BRIDGE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
-    fn loopback_requires_playback_before_muting_and_recovers_on_disconnect() {
+    fn microphone_works_without_system_audio_and_silences_on_stop() {
+        let _guard = BRIDGE.lock().unwrap();
+        let key = random();
+        let (mut receiver, _) = crate::receiver::Receiver::new(&key);
+        let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        sender.set_nonblocking(true).unwrap();
+        let pc = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        pc.set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let dest = pc.local_addr().unwrap();
+        let (tx, rx) = bounded(12);
+        sh_enable(false);
+        mic_input::sh_mic(true);
+        let thread = std::thread::spawn(move || stream(sender, Codec::new(&key), None, dest, rx));
+        let mut data = [0; 1200];
+        let mut out = [0.; FRAMES];
+        let start = Instant::now();
+        let mut seq = 0;
+        while start.elapsed() < Duration::from_secs(3) {
+            if let Ok((n, addr)) = pc.recv_from(&mut data)
+                && let Some(lease) =
+                    receiver.receive(&pc, addr, &mut data[..n], Instant::now(), true)
+            {
+                for _ in 0..8 {
+                    seq += 1;
+                    lease.send(&pc, seq, 44100, [8192; FRAMES]);
+                }
+            }
+            unsafe { mic_input::sh_mic_render(out.as_mut_ptr(), out.len()) };
+            if out[0] != 0. {
+                break;
+            }
+        }
+        let rendered = out;
+        mic_input::sh_mic(false);
+        unsafe { mic_input::sh_mic_render(out.as_mut_ptr(), out.len()) };
+        drop(tx);
+        thread.join().unwrap();
+        sh_enable(true);
+        assert!(!receiver.has_audio());
+        assert!(rendered.iter().all(|v| *v == 0.25));
+        assert!(out.iter().all(|v| *v == 0.));
+    }
+
+    #[test]
+    fn duplex_loopback_keeps_mic_separate_from_playback_and_recovers_on_disconnect() {
+        let _guard = BRIDGE.lock().unwrap();
         use crate::receiver::Receiver;
         let key = random();
         let (mut receiver, mut player) = Receiver::new(&key);
@@ -405,11 +481,19 @@ mod tests {
         let mut buf = [0; 1200];
         let mut sent = false;
         let mut rendered = false;
-        while start.elapsed() < Duration::from_secs(3) && sh_status() & 2 == 0 {
+        let mut mic_rendered = false;
+        let mut seq = 0;
+        mic_input::sh_mic(true);
+        while start.elapsed() < Duration::from_secs(3) && (sh_status() & 2 == 0 || !mic_rendered) {
             if let Ok((n, addr)) = socket.recv_from(&mut buf) {
                 let now = Instant::now();
                 receiver.tick(now);
-                receiver.receive(&socket, addr, &mut buf[..n], now);
+                if let Some(lease) = receiver.receive(&socket, addr, &mut buf[..n], now, true) {
+                    for _ in 0..8 {
+                        seq += 1;
+                        lease.send(&socket, seq, 48000, [-4096; FRAMES]);
+                    }
+                }
             }
             if sh_status() & 1 != 0 && !sent {
                 assert_eq!(sh_status(), 1);
@@ -424,6 +508,12 @@ mod tests {
                 }
                 sent = true;
             }
+            let mut mic = [0.; FRAMES];
+            unsafe { mic_input::sh_mic_render(mic.as_mut_ptr(), mic.len()) };
+            if mic[0] != 0. {
+                assert_eq!(mic[0], -0.125);
+                mic_rendered = true;
+            }
             let mut out = [0.; 480];
             player.render(&mut out, 2, 44100, |v| v);
             if out[0] != 0. {
@@ -431,7 +521,8 @@ mod tests {
                 rendered = true;
             }
         }
-        assert!(rendered);
+        mic_input::sh_mic(false);
+        assert!(rendered && mic_rendered);
         assert_eq!(sh_status(), 3);
         drop(socket);
         std::thread::sleep(LEASE + Duration::from_millis(150));

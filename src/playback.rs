@@ -5,6 +5,35 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+#[derive(Default)]
+pub(crate) struct Sequence {
+    pub last: Option<std::time::Instant>,
+    highest: u64,
+    seen: u64,
+}
+
+impl Sequence {
+    // Track the last 64 sequence numbers so a reordered packet only enters
+    // the playback queue once, even if it arrived over both network paths.
+    pub(crate) fn accept(&mut self, seq: u64, now: std::time::Instant) -> bool {
+        if seq == 0 || seq == u64::MAX {
+            return false;
+        }
+        if seq > self.highest {
+            let advance = (seq - self.highest).min(64) as u32;
+            self.seen = self.seen.checked_shl(advance).unwrap_or(0);
+            self.highest = seq;
+            self.last = Some(now);
+        }
+        let age = self.highest - seq;
+        if age >= 64 || self.seen & (1 << age) != 0 {
+            return false;
+        }
+        self.seen |= 1 << age;
+        true
+    }
+}
+
 pub(crate) struct Packet {
     pub session: Token,
     pub seq: u64,

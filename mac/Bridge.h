@@ -11,3 +11,6 @@ bool sh_quiet(void);
 uint8_t sh_status(void);
 uint32_t sh_blocks(void);
 void sh_submit(const float *left, const float *right, size_t frames, uint32_t rate);
+void sh_mic(bool request);
+bool sh_mic_receiving(void);
+void sh_mic_render(float *output, size_t frames);

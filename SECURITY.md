@@ -9,6 +9,8 @@ Please use public issues only for non-sensitive bugs. Security fixes target the 
 ## What leaves each device
 
 - The Mac captures system audio, including sounds from other apps, calls and notifications. **Mute Mac** affects local playback. To stop transmission, turn off **Stream to Windows** or quit Soundhop.
+- Microphone sharing starts off. Windows requires local permission in the tray and a fresh encrypted challenge response from the paired Mac before opening the input. The Mac requests audio while **Use Windows microphone** is on and a client has the virtual input open. Windows renews access for 1.1 seconds per exchange. Turning off permission on the PC revokes access locally. Quitting Windows Soundhop or replacing a pairing clears permission.
+- **Stream to Windows** and **Mute Mac** have no effect on the Windows microphone. A muted call or a background app can keep the input open. The virtual microphone is system-wide. Other local recording clients with input access can also use it, and the hidden feed is a routing device, not an access control boundary.
 - While the Mac pairing screen is visible, it sends LAN discovery requests. Windows replies with its PC name only while an invitation is active and name sharing is enabled. Clear **Share this PC’s name during pairing** for that session to suppress the name. Discovery messages are unauthenticated. Confirm the code on the intended PC.
 - Soundhop uses IPv4 UDP port 48573 on Windows. Restrict inbound access to trusted networks or authorized tailnet peers. Avoid exposing the port to the public internet. Other devices on the network may observe traffic timing, addresses and packet sizes.
 - The apps have no Soundhop backend or analytics. An optional receiver address is kept in Mac preferences.

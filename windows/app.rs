@@ -1,3 +1,4 @@
+mod microphone;
 mod tray;
 
 use cpal::{
@@ -22,6 +23,10 @@ pub fn run() {
         Ok(key) => key,
         Err(message) => return tray::error(message),
     };
+    let Ok(mic_socket) = socket.try_clone() else {
+        return tray::error("Could not open the microphone connection.");
+    };
+    std::thread::spawn(move || microphone::run(mic_socket));
     std::thread::spawn(move || listen(socket, key));
     tray::run(key.is_none());
 }
@@ -38,11 +43,18 @@ fn receive(
     }
     match result {
         Ok((len, addr)) if buf[..len].starts_with(b"SHP1") => {
-            return crate::pairing::receive(socket, addr, &buf[..len]);
+            let key = crate::pairing::receive(socket, addr, &buf[..len]);
+            if key.is_some() {
+                microphone::allow(false);
+            }
+            return key;
         }
         Ok((len, addr)) => {
-            if let Some(rx) = receiver {
-                rx.receive(socket, addr, &mut buf[..len], now);
+            if let Some(rx) = receiver
+                && let Some(lease) =
+                    rx.receive(socket, addr, &mut buf[..len], now, microphone::allowed())
+            {
+                microphone::renew(lease);
             }
         }
         Err(e)
@@ -108,7 +120,13 @@ fn listen(socket: UdpSocket, mut key: Option<[u8; 32]>) {
         });
         let Some((device_id, _stream)) = output else {
             tray::status("No audio output · Retrying");
-            std::thread::sleep(Duration::from_secs(2));
+            let retry = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < retry {
+                if let Some(new_key) = receive(&socket, Some(&mut receiver), &mut buf) {
+                    key = Some(new_key);
+                    break;
+                }
+            }
             continue;
         };
         let mut check = Instant::now();

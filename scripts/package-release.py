@@ -7,7 +7,7 @@ import subprocess
 from zipfile import ZIP_DEFLATED, ZipFile
 
 os.chdir(Path(__file__).resolve().parents[1])
-dist = Path("dist")
+dist = Path(os.environ.get("SOUNDHOP_DIST", "dist"))
 output = dist / "release"
 
 
@@ -57,7 +57,7 @@ if __name__ == "__main__":
     subprocess.run(["./build.sh"], check=True)
     sysroot = Path(subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip())
     output.mkdir(exist_ok=True)
-    mac = {}
+    mac = {"SoundhopMicrophone.pkg": (dist / "SoundhopMicrophone.pkg").read_bytes()}
     for path in ("Info.plist", "MacOS/Soundhop", "Resources/Soundhop.icns",
                  "_CodeSignature/CodeResources"):
         name = "Soundhop.app/Contents/" + path

@@ -22,7 +22,7 @@
   <img src="docs/pairing.png" alt="Soundhop looking for a Windows PC on the local network" width="45%">
 </p>
 
-Soundhop sends the full stereo mix from one Mac to one Windows PC. It finds your PC on the local network, reconnects after sleep, and follows the default Windows playback device. Audio travels directly between the two apps. You don’t need a Soundhop account, a virtual audio driver, or a server.
+Soundhop sends the full stereo mix from one Mac to one Windows PC. It finds your PC on the local network, reconnects after sleep, and follows the default Windows playback device. Audio travels directly between the two apps. Mac-to-Windows playback needs no account, driver or server. The [optional microphone](#use-a-windows-microphone-on-mac) sends audio the other way.
 
 ## Install
 
@@ -49,6 +49,19 @@ Download both ZIPs from the [GitHub release](https://github.com/D3OXY/soundhop/r
 - **Close the Mac window** to keep streaming. Reopen Soundhop from Spotlight or Applications for Settings. There’s no Mac menu bar or Dock icon. **Quit Soundhop** stops it.
 - **Launch at login** on Mac and **Launch at sign-in** on Windows are optional. Enable each on its own device.
 
+### Use a Windows microphone on Mac
+
+**Available in source builds of both apps.** The 0.4.1 downloads above support playback only. Existing pairs can keep their keys.
+
+1. On the Mac, run `SoundhopMicrophone.pkg` from the build, approve the system-wide installation and restart the Mac. The installer is unsigned and the native Core Audio plug-in is ad hoc signed. Install only a build you trust.
+2. In the Windows tray, choose **Microphone** → **Windows default** or select a specific input. Turn on **Allow microphone sharing**. This resets when you quit Windows Soundhop or pair again.
+3. In Mac Soundhop, enable **Use Windows microphone**. In your call or recording app, select **Soundhop Microphone** as the input. Your Mac’s default input stays unchanged.
+4. The Windows waveform turns orange during capture. To stop sharing immediately on the PC, clear **Allow microphone sharing**. Muting inside a call may leave the input open.
+
+The microphone works with **Stream to Windows** on or off. Use headphones to avoid acoustic echo. Soundhop sends the first input channel as encrypted mono audio and exposes a 48 kHz microphone on the Mac. If the selected PC input disappears, Soundhop waits for it instead of switching to another microphone. For access errors, check that Windows allows desktop apps to access the microphone.
+
+To uninstall, turn off **Use Windows microphone**, move only `/Library/Audio/Plug-Ins/HAL/SoundhopMicrophone.driver` to the Trash in Finder and restart the Mac.
+
 ### Tailscale or a different subnet
 
 Enter the PC’s IPv4 address in **Automatic** mode. Use its Tailscale IPv4 address when the devices are on separate networks and connected to the same tailnet. Pairing tries the address first and adds LAN discovery after about 700 ms without a reply. During playback, the local route takes priority. You can leave a Tailscale address saved while Tailscale is off.
@@ -73,7 +86,7 @@ Quit Soundhop on the device you’re updating and replace the app in the same lo
 
 Core Audio captures the Mac’s stereo output. The sender transmits encrypted PCM16 over UDP. At 48 kHz the audio payload uses about 1.54 Mbps. Windows plays through WASAPI, reorders packets, fills gaps with silence and resamples to the output device’s rate. The adaptive buffer ranges from 24 to 64 ms. Total latency also depends on the network and hardware.
 
-During digital silence, audio packets stop after a 200 ms tail. Connection probes continue and Windows releases the playback device after 1.5 seconds without audio. A lost route expires after 1.1 seconds. While disconnected, discovery backs off to one probe per destination every two seconds.
+During digital silence on the Mac, system audio packets stop after a 200 ms tail. Connection probes continue and Windows releases the playback device after 1.5 seconds without audio. A lost route expires after 1.1 seconds. While disconnected, discovery backs off to one probe per destination every two seconds.
 
 See [Security and privacy](SECURITY.md) for pairing, encryption and private reporting. For build instructions and hardware tests, see [Contributing](CONTRIBUTING.md).
 

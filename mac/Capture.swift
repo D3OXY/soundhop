@@ -6,18 +6,18 @@ struct AudioError: Error, CustomStringConvertible {
   init(_ text: String) { description = text }
 }
 
-private func check(_ status: OSStatus, _ operation: String) throws {
+func check(_ status: OSStatus, _ operation: String) throws {
   guard status == noErr else { throw AudioError("\(operation) (\(status))") }
 }
 
-private func address(_ selector: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
+func address(_ selector: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
   AudioObjectPropertyAddress(
     mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal,
     mElement: kAudioObjectPropertyElementMain)
 }
 
 final class Capture {
-  private let description = CATapDescription(stereoGlobalTapButExcludeProcesses: [])
+  private var description = CATapDescription(stereoGlobalTapButExcludeProcesses: [])
   private var tap: AudioObjectID = 0
   private var device: AudioObjectID = 0
   private var activity: NSObjectProtocol?
@@ -50,7 +50,20 @@ final class Capture {
 
   var needsRestart: Bool { output != Self.defaultOutput() || (try? sampleRate()) != rate }
 
-  func start() throws {
+  func start(excludingSelf: Bool) throws {
+    if excludingSelf {
+      // The hidden output carries speech. Never include it in the global tap.
+      var key = address(kAudioHardwarePropertyTranslatePIDToProcessObject)
+      var pid = getpid()
+      var process: AudioObjectID = 0
+      var size = UInt32(MemoryLayout.size(ofValue: process))
+      try check(
+        AudioObjectGetPropertyData(
+          AudioObjectID(kAudioObjectSystemObject), &key, UInt32(MemoryLayout<pid_t>.size),
+          &pid, &size, &process), "Identify microphone feed")
+      guard process != 0 else { throw AudioError("Couldn’t exclude microphone feed") }
+      description = CATapDescription(stereoGlobalTapButExcludeProcesses: [process])
+    }
     output = Self.defaultOutput()
     description.name = "Soundhop Stereo"
     description.uuid = UUID()

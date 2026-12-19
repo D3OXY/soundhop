@@ -8,6 +8,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Obse
   @Published private(set) var login = false
   @Published private(set) var enabled = true
   @Published private(set) var mute = true
+  @Published private(set) var useMic = false
+  @Published private(set) var micDetail = "Use your PC’s input in Mac apps."
   @Published private(set) var available = false
 
   @Published private(set) var settingsVisible = false
@@ -19,6 +21,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Obse
   private var window: NSWindow?
   private var timer: Timer?
   private var capture: Capture?
+  private var microphone: Microphone?
   private var retry = Date.distantPast
   private var lastBlock = Date.distantPast
   private var lastCheck = Date.distantPast
@@ -34,6 +37,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Obse
       || event?.paramDescriptor(forKeyword: AEKeyword(keyAELaunchedAsLogInItem)) != nil
     let defaults = UserDefaults.standard
     defaults.register(defaults: ["mute": true, "enabled": true])
+    useMic = defaults.bool(forKey: "useMic")
     mute = defaults.bool(forKey: "mute")
     enabled = defaults.bool(forKey: "enabled")
     let center = NSWorkspace.shared.notificationCenter
@@ -57,6 +61,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Obse
   @discardableResult
   private func start(key: Data, ip: UInt32) -> Bool {
     timer?.invalidate()
+    microphone = nil
     capture = nil
     guard
       key.withUnsafeBytes({
@@ -161,18 +166,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Obse
   }
 
   private func schedule(_ delay: TimeInterval) {
+    let interval = useMic ? min(delay, 0.35) : delay
     let next = Timer(
-      timeInterval: delay, target: self, selector: #selector(tick), userInfo: nil, repeats: false)
-    next.tolerance = delay * 0.1
+      timeInterval: interval, target: self, selector: #selector(tick), userInfo: nil, repeats: false)
+    next.tolerance = interval * 0.1
     timer = next
     RunLoop.main.add(next, forMode: .common)
   }
 
   @objc private func tick() {
     timer?.invalidate()
+    if available && useMic && !sleeping {
+      let message = updateMic()
+      if micDetail != message { micDetail = message }
+    } else {
+      microphone = nil
+    }
     guard available, enabled, !sleeping else {
       capture = nil
-      if available { show("Streaming paused", "Audio stays on this Mac.") }
+      if available {
+        show("Mac audio paused", "System audio stays on this Mac.")
+        if useMic && !sleeping { schedule(0.35) }
+      }
       return
     }
     let flags = sh_status()
@@ -202,7 +217,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Obse
     do {
       if capture == nil {
         let newCapture = Capture()
-        try newCapture.start()
+        try newCapture.start(excludingSelf: microphone != nil)
         capture = newCapture
         lastBlock = Date()
         quietUntil = .distantPast
@@ -244,6 +259,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Obse
     }
   }
 
+  private func updateMic() -> String {
+    let input = Microphone.input
+    let feed = Microphone.feed
+    guard input != 0, feed != 0 else {
+      microphone = nil
+      return "Install SoundhopMicrophone.pkg and restart."
+    }
+    guard Microphone.inUse(input) else {
+      microphone = nil
+      return "Select Soundhop Microphone in your app."
+    }
+    if microphone != nil && !Microphone.inUse(feed) { microphone = nil }
+    if microphone == nil {
+      // Rebuild the system tap with the feed process excluded before sending audio.
+      capture = nil
+      do {
+        let mic = Microphone()
+        try mic.start(feed)
+        microphone = mic
+      } catch {
+        return "Couldn’t open the microphone feed."
+      }
+    }
+    if sh_mic_receiving() { return "Receiving audio from Windows." }
+    return sh_status() & 1 == 0 ? "Waiting for Windows." : "Allow microphone sharing in the PC tray."
+  }
+
+  func setUseMic(_ value: Bool) {
+    useMic = value
+    UserDefaults.standard.set(value, forKey: "useMic")
+    if !value { micDetail = "Use your PC’s input in Mac apps." }
+    tick()
+  }
+
   func setMute(_ value: Bool) {
     mute = value
     UserDefaults.standard.set(value, forKey: "mute")
@@ -277,6 +326,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Obse
 
   @objc private func sleep() {
     sleeping = true
+    microphone = nil
     capture = nil
     timer?.invalidate()
     sh_enable(false)
@@ -288,7 +338,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Obse
     tick()
   }
 
-  func applicationWillTerminate(_ notification: Notification) { capture = nil }
+  func applicationWillTerminate(_ notification: Notification) {
+    microphone = nil
+    capture = nil
+  }
 }
 
 let app = NSApplication.shared

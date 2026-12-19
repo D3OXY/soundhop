@@ -1,3 +1,5 @@
+use super::microphone;
+use std::sync::atomic::{AtomicPtr, Ordering};
 use std::{
     ptr::{null, null_mut},
     sync::Mutex,
@@ -11,6 +13,20 @@ use windows_sys::Win32::{
 };
 
 static STATUS: Mutex<&str> = Mutex::new("Starting…");
+static MIC: Mutex<(&str, bool)> = Mutex::new(("Waiting for a Mac app to use the mic", false));
+static WINDOW: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(null_mut());
+const MIC_CHANGED: u32 = WM_APP + 2;
+
+pub fn mic_status(text: &'static str, active: bool) {
+    *MIC.lock().unwrap() = (text, active);
+    let hwnd = WINDOW.load(Ordering::Acquire);
+    if !hwnd.is_null() {
+        unsafe {
+            PostMessageW(hwnd, MIC_CHANGED, 0, 0);
+        }
+    }
+}
+
 const EVENT: u32 = WM_APP + 1;
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 fn wide(s: &str) -> Vec<u16> {
@@ -51,12 +67,12 @@ fn toggle_login() {
     }
 }
 // Small high-contrast waveform for the notification area.
-fn waveform() -> HICON {
+fn waveform(active: bool) -> HICON {
     let mut pixels = [0u32; 16 * 16];
     for (bar, height) in [4, 10, 14, 8, 4].into_iter().enumerate() {
         for y in (16 - height) / 2..(16 + height) / 2 {
             let x = 1 + bar * 3;
-            pixels[y * 16 + x..y * 16 + x + 2].fill(0xff24bfa5);
+            pixels[y * 16 + x..y * 16 + x + 2].fill(if active { 0xffff9f38 } else { 0xff24bfa5 });
         }
     }
     unsafe {
@@ -74,16 +90,21 @@ fn waveform() -> HICON {
 
 fn notify(hwnd: HWND, action: u32) -> bool {
     unsafe {
+        let active = MIC.lock().unwrap().1;
         let mut data = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
             uID: 1,
             uFlags: NIF_ICON | NIF_TIP | NIF_MESSAGE,
             uCallbackMessage: EVENT,
-            hIcon: waveform(),
+            hIcon: waveform(active),
             ..Default::default()
         };
-        let title = wide("Soundhop");
+        let title = wide(if active {
+            "Soundhop · Sharing microphone"
+        } else {
+            "Soundhop"
+        });
         data.szTip[..title.len()].copy_from_slice(&title);
         let ok = Shell_NotifyIconW(action, &data) != 0;
         DestroyIcon(data.hIcon);
@@ -208,10 +229,36 @@ unsafe extern "system" fn pair_dialog(hwnd: HWND, msg: u32, w: WPARAM, _: LPARAM
 unsafe extern "system" fn window(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         match msg {
+            MIC_CHANGED => {
+                notify(hwnd, NIM_MODIFY);
+                0
+            }
             EVENT if matches!(l as u32, WM_LBUTTONUP | WM_RBUTTONUP) => {
                 let menu = CreatePopupMenu();
                 let info = format!("Soundhop  ·  {}", *STATUS.lock().unwrap());
                 AppendMenuW(menu, MF_GRAYED, 0, wide(&info).as_ptr());
+                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                let allowed = microphone::allowed();
+                if allowed {
+                    AppendMenuW(menu, MF_GRAYED, 0, wide(MIC.lock().unwrap().0).as_ptr());
+                }
+                AppendMenuW(
+                    menu,
+                    if allowed { MF_CHECKED } else { 0 },
+                    4,
+                    wide("Allow microphone sharing").as_ptr(),
+                );
+                let choices = microphone::choices();
+                let inputs = CreatePopupMenu();
+                for (i, (_, name, checked)) in choices.iter().enumerate() {
+                    AppendMenuW(
+                        inputs,
+                        if *checked { MF_CHECKED } else { 0 },
+                        100 + i,
+                        wide(name).as_ptr(),
+                    );
+                }
+                AppendMenuW(menu, MF_POPUP, inputs as usize, wide("Microphone").as_ptr());
                 AppendMenuW(menu, MF_SEPARATOR, 0, null());
                 AppendMenuW(menu, 0, 3, wide("Pair with Mac…").as_ptr());
                 AppendMenuW(
@@ -237,6 +284,12 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
                 match action {
                     1 => toggle_login(),
                     3 => pair(hwnd),
+                    4 => microphone::allow(!allowed),
+                    i if i >= 100 => {
+                        if let Some((id, _, _)) = choices.get((i - 100) as usize) {
+                            microphone::select(id.clone());
+                        }
+                    }
                     2 => {
                         DestroyWindow(hwnd);
                     }
@@ -287,6 +340,7 @@ pub fn run(needs_pairing: bool) {
         if hwnd.is_null() || !notify(hwnd, NIM_ADD) {
             return error("Could not add the Soundhop tray icon.");
         }
+        WINDOW.store(hwnd, Ordering::Release);
         if needs_pairing {
             pair(hwnd);
         }
