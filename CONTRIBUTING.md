@@ -32,7 +32,7 @@ The tests use synthetic audio and loopback sockets. For changes that affect the 
 2. Play stereo audio, switch the Windows output and toggle local playback.
 3. Stop audio, resume it and check the start of the next sound. Quit Windows Soundhop while playing and check that local sound returns.
 4. Reopen the receiver, test sleep and wake, then try separate LANs with Tailscale if available.
-5. On a test Mac, install the microphone package and restart. Select **Soundhop Microphone** in a recording app. Check silence before Windows consent, then check voice with Mac playback paused and with both directions active. Verify the Windows tray indicator, input changes, unplugging a pinned mic, revocation, closing the recording app and re-pairing. Check that speech is absent from the return mix with headphones.
+5. On a test Mac, install the microphone package and restart. Select **Soundhop Microphone** in a recording app. Check silence before Windows consent, then check voice with Mac playback paused and with both directions active. Verify the Windows tray indicator, input changes, unplugging a pinned mic and closing the recording app. Restart Soundhop with sharing on and off, check the pinned input while enabled and confirm re-pairing clears permission. Check that speech is absent from the return mix with headphones.
 
 ## Source map
 

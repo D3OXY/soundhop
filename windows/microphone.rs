@@ -2,8 +2,10 @@ use cpal::{
     Device, DeviceId, FromSample, SampleFormat, SizedSample, Stream, StreamConfig,
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
+use sha2::{Digest, Sha256};
 use soundhop::{
     FRAMES,
+    pairing::Key,
     receiver::{MicCommand, MicLease},
 };
 use std::{
@@ -11,19 +13,86 @@ use std::{
     sync::{Condvar, Mutex},
     time::{Duration, Instant},
 };
+use windows_registry::CURRENT_USER;
 
+const SETTINGS: &str = r"Software\Soundhop";
+const GRANT: &str = "AllowedMicrophone";
+
+#[derive(Default)]
 struct Sharing {
+    pairing: Option<String>,
     allowed: bool,
     selected: Option<DeviceId>,
     lease: Option<MicLease>,
 }
 
+impl Sharing {
+    fn load(key: Option<&Key>, path: &str) -> Self {
+        let Some(key) = key else {
+            return Self::default();
+        };
+        // A new pairing invalidates the old grant even if the app exits during pairing.
+        let fingerprint = Sha256::new()
+            .chain_update(b"Soundhop mic v1")
+            .chain_update(key)
+            .finalize();
+        let pairing = format!("{fingerprint:x}");
+        let mut state = Self::default();
+        if let Ok(saved) = CURRENT_USER.open(path).and_then(|k| k.get_string(GRANT))
+            && let Some((owner, input)) = saved.split_once(' ')
+            && owner == pairing
+        {
+            if input == "default" {
+                state.allowed = true;
+            } else if let Ok(id) = input.parse::<DeviceId>()
+                && !id.id().is_empty()
+            {
+                state.selected = Some(id);
+                state.allowed = true;
+            }
+        }
+        state.pairing = Some(pairing);
+        state
+    }
+
+    fn save(&self, path: &str) -> bool {
+        let Some(pairing) = &self.pairing else {
+            return false;
+        };
+        CURRENT_USER
+            .create(path)
+            .and_then(|k| {
+                if self.allowed {
+                    let input = self
+                        .selected
+                        .as_ref()
+                        .map_or_else(|| "default".to_owned(), ToString::to_string);
+                    k.set_string(GRANT, format!("{pairing} {input}"))
+                } else {
+                    k.remove_value(GRANT)
+                }
+            })
+            .is_ok()
+    }
+}
+
 static STATE: Mutex<Sharing> = Mutex::new(Sharing {
+    pairing: None,
     allowed: false,
     selected: None,
     lease: None,
 });
 static READY: Condvar = Condvar::new();
+
+pub fn set_pairing(key: Option<&Key>) {
+    let mut state = STATE.lock().unwrap();
+    *state = Sharing::load(key, SETTINGS);
+    READY.notify_one();
+}
+
+pub fn paired() -> bool {
+    STATE.lock().unwrap().pairing.is_some()
+}
 
 pub fn allowed() -> bool {
     STATE.lock().unwrap().allowed
@@ -34,6 +103,15 @@ pub fn allow(value: bool) {
     state.allowed = value;
     state.lease = None;
     READY.notify_one();
+    if !state.save(SETTINGS) {
+        state.allowed = false;
+        drop(state);
+        super::tray::error(if value {
+            "Could not save microphone permission. Sharing is off."
+        } else {
+            "Sharing stopped, but the change could not be saved. Sharing may resume after restart."
+        });
+    }
 }
 
 pub fn handle(command: MicCommand, socket: &UdpSocket) {
@@ -46,7 +124,14 @@ pub fn handle(command: MicCommand, socket: &UdpSocket) {
 
 pub fn select(id: Option<DeviceId>) {
     let mut state = STATE.lock().unwrap();
-    state.selected = id;
+    let previous = std::mem::replace(&mut state.selected, id);
+    if state.allowed && !state.save(SETTINGS) {
+        state.selected = previous;
+        drop(state);
+        return super::tray::error(
+            "Could not save the microphone change. The previous input is still selected.",
+        );
+    }
     state.lease = None;
     READY.notify_one();
 }
@@ -193,5 +278,45 @@ pub fn run(socket: UdpSocket) {
         }
         drop(stream);
         super::tray::mic_status("Waiting for a Mac app to use the mic", false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn microphone_grant_is_scoped_to_the_pairing_and_input() {
+        let path = format!(r"Software\Soundhop-Test-{}", std::process::id());
+        let key = [1; 32];
+        let restart = || Sharing::load(Some(&key), &path);
+        let mut state = restart();
+        assert!(!state.allowed);
+        state.allowed = true;
+        assert!(state.save(&path));
+        let mut restored = restart();
+        assert!(restored.allowed);
+        assert!(restored.selected.is_none());
+        assert!(restored.lease.is_none());
+
+        restored.selected = Some("wasapi:test-input".parse().unwrap());
+        assert!(restored.save(&path));
+        let mut pinned = restart();
+        assert!(pinned.allowed);
+        assert_eq!(pinned.selected, restored.selected);
+        assert!(!Sharing::load(Some(&[2; 32]), &path).allowed);
+        assert!(!Sharing::load(None, &path).allowed);
+
+        pinned.allowed = false;
+        assert!(pinned.save(&path));
+        assert!(!restart().allowed);
+        let invalid = format!("{} invalid", pinned.pairing.unwrap());
+        CURRENT_USER
+            .create(&path)
+            .unwrap()
+            .set_string(GRANT, invalid)
+            .unwrap();
+        assert!(!restart().allowed);
+        CURRENT_USER.remove_tree(&path).unwrap();
     }
 }

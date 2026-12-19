@@ -26,6 +26,7 @@ pub fn run() {
     let Ok(mic_socket) = socket.try_clone() else {
         return tray::error("Could not open the microphone connection.");
     };
+    microphone::set_pairing(key.as_ref());
     std::thread::spawn(move || microphone::run(mic_socket));
     std::thread::spawn(move || listen(socket, key));
     tray::run(key.is_none());
@@ -44,8 +45,8 @@ fn receive(
     match result {
         Ok((len, addr)) if buf[..len].starts_with(b"SHP1") => {
             let key = crate::pairing::receive(socket, addr, &buf[..len]);
-            if key.is_some() {
-                microphone::allow(false);
+            if let Some(ref key) = key {
+                microphone::set_pairing(Some(key));
             }
             return key;
         }

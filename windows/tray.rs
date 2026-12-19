@@ -244,7 +244,13 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
                 }
                 AppendMenuW(
                     menu,
-                    if allowed { MF_CHECKED } else { 0 },
+                    if allowed {
+                        MF_CHECKED
+                    } else if microphone::paired() {
+                        0
+                    } else {
+                        MF_GRAYED
+                    },
                     4,
                     wide("Allow microphone sharing").as_ptr(),
                 );

@@ -54,7 +54,7 @@ Download both ZIPs from the [GitHub release](https://github.com/D3OXY/soundhop/r
 **Available in source builds of both apps.** The 0.4.1 downloads above support playback only. Existing pairs can keep their keys.
 
 1. On the Mac, run `SoundhopMicrophone.pkg` from the build, approve the system-wide installation and restart the Mac. The installer is unsigned and the native Core Audio plug-in is ad hoc signed. Install only a build you trust.
-2. In the Windows tray, choose **Microphone** → **Windows default** or select a specific input. Turn on **Allow microphone sharing**. This resets when you quit Windows Soundhop or pair again.
+2. In the Windows tray, choose **Microphone** → **Windows default** or select a specific input. Turn on **Allow microphone sharing**. While sharing is allowed, Soundhop remembers your permission and chosen input across app and PC restarts. Pairing again turns sharing off.
 3. In Mac Soundhop, enable **Use Windows microphone**. In your call or recording app, select **Soundhop Microphone** as the input. Your Mac’s default input stays unchanged.
 4. The Windows waveform turns orange during capture. To stop sharing immediately on the PC, clear **Allow microphone sharing**. Muting inside a call may leave the input open.
 
